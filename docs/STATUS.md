@@ -99,8 +99,10 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
 
   Capacity scales linearly with rooms; no room stalled or dropped. One misbehaving room in 1 of 3
   runs at 4 + 4: server 1 room 2 ran at 2.4 Mbit/s (27.4 s instead of 12 s), which halved that run's
-  aggregate. Not reproduced in two reruns; cause unknown (possibly a lost ack leaving the window
-  shut until the 1 s idle ack).
+  aggregate. Likely a lost ack leaving the window shut until the 1 s idle ack, so the receiver now
+  also acks every 200 ms whenever it has unacknowledged bytes. Since then: three 4 + 4 runs at
+  38.4-41.0 Mbit/s and one 8 + 8 run at 62.2 Mbit/s, no room stalled (in the 8 + 8 run all of
+  server 2's rooms ran at 3.9-4.3 Mbit/s together, i.e. that server was slower, not one room).
 - Design consequence: one flow is capped at one room's ~5.5 Mbit/s. Exceeding that needs striping a
   flow across rooms, which needs resequencing in the mux (not built; to be designed).
 - Unanswered: what sets the ~5.5 Mbit/s per-room ceiling (the JVB logs were not read; check them

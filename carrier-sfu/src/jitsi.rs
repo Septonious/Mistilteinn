@@ -51,7 +51,9 @@ const SYN_EVERY: Duration = Duration::from_millis(500);
 const WINDOW: u64 = 128 * 1024;
 /// The receiver acknowledges at least this often, so the sender rarely waits on a full window.
 const ACK_EVERY: u64 = 32 * 1024;
-/// Repeats the latest ack while idle, in case the bridge dropped one.
+/// Acks bytes received since the last ack, so a dropped ack costs at most this long.
+const ACK_SOON: Duration = Duration::from_millis(200);
+/// Repeats the latest ack while idle, in case the bridge dropped the last one.
 const ACK_IDLE: Duration = Duration::from_secs(1);
 const CONFERENCE_RETRY: Duration = Duration::from_millis(500);
 
@@ -304,6 +306,7 @@ impl Driver {
         let mut open = false;
         let mut syn = interval(SYN_EVERY);
         let mut ping = interval(PING_EVERY);
+        let mut ack_soon = interval(ACK_SOON);
         let mut ack_idle = interval(ACK_IDLE);
         let mut heard = Instant::now();
         let dc = self.dc.clone();
@@ -349,6 +352,7 @@ impl Driver {
                     _ => {}
                 },
                 _ = syn.tick(), if open && ready.is_some() => self.say("syn").await?,
+                _ = ack_soon.tick(), if self.received > self.acked_up_to => self.ack_bytes().await?,
                 _ = ack_idle.tick(), if ready.is_none() => self.ack_bytes().await?,
                 _ = ping.tick() => {
                     if heard.elapsed() > SIGNALING_DEAD {
