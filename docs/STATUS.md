@@ -42,7 +42,7 @@ the bridge** (no account, no worker). Steps:
 4. Run two endpoints (both on this VPS) in one room; drive `relay` across them and confirm a TCP
    stream round-trips through the bridge.
 
-### Progress (2026-12-17): link relays through both bridges; bulk transfer fails
+### Progress (2026-12-17): link works through both bridges; ~5.5 Mbit/s per room
 
 Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 4 is the ignored test
 `carrier-sfu/tests/jitsi_live.rs` (run command in its header), which **still fails** on both servers.
@@ -85,6 +85,27 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
 
   So one room carries about **5.5 Mbit/s (0.7 MB/s)**. The ceiling is the same at 49 ms and 91 ms
   round trips and does not rise with the window, so it looks like a rate cap, cause not yet known.
+- Multi-room (ignored test `multi_room`, release build): both ends join N rooms at once, one MT/1
+  session per room, 2 parallel 4 MiB uploads per room, flows assigned to rooms round-robin (each
+  flow stays on one room, so no resequencing). Upload direction only.
+
+  | rooms (server 1 + server 2) | all joined in | per room, Mbit/s (s1 / s2) | aggregate |
+  |---|---|---|---|
+  | 1 + 1 | 1.3 s | 5.6 / 5.1 | 10.2 Mbit/s |
+  | 2 + 2 | 2.0 s | 5.6 / 5.1 | 20.4 Mbit/s |
+  | 3 + 3 | 2.3 s | 5.6 / 5.0 | 29.6 Mbit/s |
+  | 4 + 4 | 2.1-2.3 s | 5.6 / 5.2 | 41.2-41.4 Mbit/s (one run: 19.6, see below) |
+  | 8 + 8 | 2.9 s | 5.5 / 4.8 | 75.8 Mbit/s |
+
+  Capacity scales linearly with rooms; no room stalled or dropped. One misbehaving room in 1 of 3
+  runs at 4 + 4: server 1 room 2 ran at 2.4 Mbit/s (27.4 s instead of 12 s), which halved that run's
+  aggregate. Not reproduced in two reruns; cause unknown (possibly a lost ack leaving the window
+  shut until the 1 s idle ack).
+- Design consequence: one flow is capped at one room's ~5.5 Mbit/s. Exceeding that needs striping a
+  flow across rooms, which needs resequencing in the mux (not built; to be designed).
+- Unanswered: what sets the ~5.5 Mbit/s per-room ceiling (the JVB logs were not read; check them
+  with `docker logs` for the JVB container on server 1 and `/var/log/jitsi/jvb.log` on server 2), and
+  whether JVB treats a data-only endpoint (no audio track) differently.
 - To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
 
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never
