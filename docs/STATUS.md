@@ -108,6 +108,16 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
 - Unanswered: what sets the ~5.5 Mbit/s per-room ceiling (the JVB logs were not read; check them
   with `docker logs` for the JVB container on server 1 and `/var/log/jitsi/jvb.log` on server 2), and
   whether JVB treats a data-only endpoint (no audio track) differently.
+- VP8 mode, gate passed (`JitsiConfig::mode = DataMode::Vp8`; `JITSI_MODE=vp8` in the live tests).
+  The endpoint negotiates the offered `video` content (VP8 only, Unified Plan, one video m-line)
+  next to the data channel, announces its video source to Jicofo as `<nick>-v0` in
+  `session-accept` and unmuted in presence, sends a 16x16 black VP8 keyframe every 100 ms, and asks
+  the bridge for the peer's video (`ReceiverVideoConstraints`). On both servers the peer's
+  `on_track` fires and receives that RTP (payload type 100, ~10 packets/s, 34 bytes each) while
+  DataChannel traffic runs unchanged. The data plane inside VP8 is not built yet.
+  Limits: no audio transceiver, because webrtc-rs maps an RTP SSRC the SDP did not declare to a track
+  only when there is exactly one media transceiver; audio would need Jicofo's `source-add` applied by
+  renegotiation. No TWCC yet.
 - To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
 
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never

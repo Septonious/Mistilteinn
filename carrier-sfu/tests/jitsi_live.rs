@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mistilteinn_carrier_sfu::jitsi::{connect, JitsiCarrier, JitsiConfig};
+use mistilteinn_carrier_sfu::jitsi::{connect, DataMode, JitsiCarrier, JitsiConfig};
 use mistilteinn_core::handshake::generate_keypair;
 use mistilteinn_manager::Manager;
 use mistilteinn_mux::Session;
@@ -40,6 +40,14 @@ async fn establish(config: JitsiConfig) -> Box<dyn Link> {
     let carrier = JitsiCarrier { desc, config };
     let manager = Manager::new(vec![Arc::new(carrier)]);
     manager.establish(conds).await.expect("carrier connects").1
+}
+
+/// `JITSI_MODE=vp8` selects the VP8 data mode; the DataChannel mode is the default.
+fn mode() -> DataMode {
+    match std::env::var("JITSI_MODE").as_deref() {
+        Ok("vp8") => DataMode::Vp8,
+        _ => DataMode::DataChannel,
+    }
 }
 
 fn room() -> String {
@@ -114,12 +122,11 @@ async fn run(var: &str, layout: Layout) {
         .trim_start_matches("https://")
         .trim_end_matches('/')
         .to_string();
-    timeout(
-        Duration::from_secs(150),
-        tcp_round_trips(layout(&host, &room(), WAIT)),
-    )
-    .await
-    .expect("finishes in time");
+    let mut config = layout(&host, &room(), WAIT);
+    config.mode = mode();
+    timeout(Duration::from_secs(150), tcp_round_trips(config))
+        .await
+        .expect("finishes in time");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -159,10 +166,9 @@ async fn multi_room() {
         let host = std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"));
         let host = host.trim_start_matches("https://").trim_end_matches('/');
         for i in 0..per_server {
-            rooms.push((
-                format!("server{}/room{i}", server + 1),
-                layout(host, &room(), WAIT),
-            ));
+            let mut config = layout(host, &room(), WAIT);
+            config.mode = mode();
+            rooms.push((format!("server{}/room{i}", server + 1), config));
         }
     }
     let flows = num("JITSI_FLOWS", 2 * rooms.len());
