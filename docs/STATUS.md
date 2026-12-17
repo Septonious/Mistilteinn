@@ -67,14 +67,24 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
   |---|---|---|
   | server 1 (`JITSI_DOMAIN1`, docker) | 1.2 s | 49 ms (51 ms) |
   | server 2 (`JITSI_DOMAIN2`, standard) | 1.3 s | 91 ms (93 ms) |
-- **Open:** under bulk load the bridge drops `EndpointMessage`s; the link sees the gap in its
-  numbering and closes ("the bridge dropped a message"). Next: windowed flow control in `JitsiLink`
-  (cap unacknowledged bytes, peer acks cumulatively), then measure throughput.
-- Questions for analysis: how many bytes or messages pass before the first drop; whether the drop
-  is at the bridge's receive or send side (the JVB log at that moment was not captured: no shell
-  access to the servers from the dev VPS; read it on the hosts via `docker logs` for the JVB
-  container on server 1, `/var/log/jitsi/jvb.log` on server 2); whether JVB treats a data-only
-  endpoint (no audio track) differently under load.
+- Fixed: bulk transfer. Unpaced, the bridge drops a message after 210-330 KB (47-63 messages) on
+  both servers. `JitsiLink` now keeps at most `WINDOW` = 128 KiB of payload unacknowledged; the
+  receiver acks cumulatively (`{"t":"ack","a":bytes}`) every 32 KiB and once a second when idle.
+  The JVB logs were not read (no shell access to the servers from the dev VPS), so the drop side is
+  inferred from our numbering, not confirmed in JVB.
+
+  Steady state for one room: 8 MiB each way through the relay, release build.
+
+  | window | server 1 up / down | server 2 up / down |
+  |---|---|---|
+  | none | drop after ~240-280 KB | drop after ~300-330 KB |
+  | 64 KiB (debug build) | 2.9 / 2.9 Mbit/s | 2.5 / 2.4 Mbit/s |
+  | 128 KiB | 5.5 / 5.6 Mbit/s | 5.2 / 5.3 Mbit/s |
+  | 256 KiB | 5.0 / 5.5 Mbit/s | 4.7 / 4.9 Mbit/s |
+  | 512 KiB | drop after 212 KB | drop after 263 KB |
+
+  So one room carries about **5.5 Mbit/s (0.7 MB/s)**. The ceiling is the same at 49 ms and 91 ms
+  round trips and does not rise with the window, so it looks like a rate cap, cause not yet known.
 - To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
 
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never

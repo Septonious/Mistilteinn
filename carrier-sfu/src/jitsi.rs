@@ -24,7 +24,7 @@ use futures_util::{SinkExt, StreamExt};
 use roxmltree::{Document, Node};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -46,6 +46,13 @@ const SEND_BUFFER: usize = 256 * 1024;
 const PING_EVERY: Duration = Duration::from_secs(10);
 const SIGNALING_DEAD: Duration = Duration::from_secs(30);
 const SYN_EVERY: Duration = Duration::from_millis(500);
+/// Most unacknowledged payload bytes in flight: the bridge drops messages it cannot queue
+/// (first drop seen after 210-330 KB unpaced). 128 KiB measured best; 512 KiB drops again.
+const WINDOW: u64 = 128 * 1024;
+/// The receiver acknowledges at least this often, so the sender rarely waits on a full window.
+const ACK_EVERY: u64 = 32 * 1024;
+/// Repeats the latest ack while idle, in case the bridge dropped one.
+const ACK_IDLE: Duration = Duration::from_secs(1);
 const CONFERENCE_RETRY: Duration = Duration::from_millis(500);
 
 const FEATURES: [&str; 11] = [
@@ -180,6 +187,7 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
     log::info!("session accepted from {local_ip}; opening the bridge channel");
 
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+    let (acked_tx, acked) = watch::channel(0);
     let (ready_tx, ready_rx) = oneshot::channel();
     let closer = Closer(Arc::new(Notify::new()));
     tokio::spawn(
@@ -189,7 +197,10 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
             pc: Arc::new(pc),
             peer: peer.clone(),
             msg_tx,
+            acked_tx,
             next: 0,
+            received: 0,
+            acked_up_to: 0,
         }
         .run(closer.0.clone(), ready_tx),
     );
@@ -197,7 +208,8 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
     Ok(JitsiLink {
         dc,
         peer,
-        sent: AsyncMutex::new(0),
+        sent: AsyncMutex::new((0, 0)),
+        acked,
         rx: AsyncMutex::new(msg_rx),
         closer,
     })
@@ -216,7 +228,10 @@ impl Drop for Closer {
 pub struct JitsiLink {
     dc: Arc<dyn DataChannel>,
     peer: String,
-    sent: AsyncMutex<u64>,
+    /// Messages and payload bytes sent so far.
+    sent: AsyncMutex<(u64, u64)>,
+    /// Payload bytes the peer has acknowledged.
+    acked: watch::Receiver<u64>,
     rx: AsyncMutex<mpsc::UnboundedReceiver<Vec<u8>>>,
     closer: Closer,
 }
@@ -236,9 +251,17 @@ impl Link for JitsiLink {
         }
         // Held across the send so numbering matches wire order.
         let mut sent = self.sent.lock().await;
-        let text = envelope(&self.peer, json!({"n": *sent, "d": B64.encode(msg)}));
+        let (n, bytes) = *sent;
+        let need = (bytes + msg.len() as u64).saturating_sub(WINDOW);
+        // Blocking here backpressures the mux and, through it, the relayed TCP connections.
+        self.acked
+            .clone()
+            .wait_for(|acked| *acked >= need)
+            .await
+            .map_err(|_| Error::Closed)?;
+        let text = envelope(&self.peer, json!({"n": n, "d": B64.encode(msg)}));
         self.dc.send_text(&text).await.map_err(|_| Error::Closed)?;
-        *sent += 1;
+        *sent = (n + 1, bytes + msg.len() as u64);
         Ok(())
     }
 
@@ -258,7 +281,10 @@ struct Driver {
     pc: Arc<dyn PeerConnection>,
     peer: String,
     msg_tx: mpsc::UnboundedSender<Vec<u8>>,
+    acked_tx: watch::Sender<u64>,
     next: u64,
+    received: u64,
+    acked_up_to: u64,
 }
 
 impl Driver {
@@ -278,6 +304,7 @@ impl Driver {
         let mut open = false;
         let mut syn = interval(SYN_EVERY);
         let mut ping = interval(PING_EVERY);
+        let mut ack_idle = interval(ACK_IDLE);
         let mut heard = Instant::now();
         let dc = self.dc.clone();
         loop {
@@ -292,12 +319,27 @@ impl Driver {
                         Some(Payload::Ack) => if let Some(r) = ready.take() {
                             let _ = r.send(());
                         },
+                        Some(Payload::Acked(bytes)) => {
+                            self.acked_tx.send_if_modified(|a| {
+                                let newer = bytes > *a;
+                                *a = (*a).max(bytes);
+                                newer
+                            });
+                        }
                         Some(Payload::Data(n, data)) => {
                             if n != self.next {
-                                return Err(wrtc_err("the bridge dropped a message"));
+                                return Err(wrtc_err(format!(
+                                    "the bridge dropped a message: expected {}, got {n}, \
+                                     after {} bytes",
+                                    self.next, self.received
+                                )));
                             }
                             self.next += 1;
+                            self.received += data.len() as u64;
                             self.msg_tx.send(data).map_err(|_| Error::Closed)?;
+                            if self.received - self.acked_up_to >= ACK_EVERY {
+                                self.ack_bytes().await?;
+                            }
                         }
                         None => {} // the bridge's own notifications
                     },
@@ -307,6 +349,7 @@ impl Driver {
                     _ => {}
                 },
                 _ = syn.tick(), if open && ready.is_some() => self.say("syn").await?,
+                _ = ack_idle.tick(), if ready.is_none() => self.ack_bytes().await?,
                 _ = ping.tick() => {
                     if heard.elapsed() > SIGNALING_DEAD {
                         return Err(wrtc_err("signaling went silent"));
@@ -330,6 +373,14 @@ impl Driver {
         let text = envelope(&self.peer, json!({ "t": what }));
         self.dc.send_text(&text).await.map_err(wrtc_err)
     }
+
+    /// Cumulative ack of the payload bytes received, which reopens the sender's window.
+    async fn ack_bytes(&mut self) -> Result<()> {
+        let text = envelope(&self.peer, json!({"t": "ack", "a": self.received}));
+        self.dc.send_text(&text).await.map_err(wrtc_err)?;
+        self.acked_up_to = self.received;
+        Ok(())
+    }
 }
 
 // ---- EndpointMessage framing ----
@@ -338,6 +389,8 @@ impl Driver {
 enum Payload {
     Syn,
     Ack,
+    /// Cumulative payload bytes the peer has received.
+    Acked(u64),
     Data(u64, Vec<u8>),
 }
 
@@ -354,7 +407,7 @@ fn unwrap(raw: &[u8], peer: &str) -> Option<Payload> {
     let p = &v["msgPayload"];
     match p["t"].as_str() {
         Some("syn") => Some(Payload::Syn),
-        Some("ack") => Some(Payload::Ack),
+        Some("ack") => Some(p["a"].as_u64().map_or(Payload::Ack, Payload::Acked)),
         _ => Some(Payload::Data(
             p["n"].as_u64()?,
             B64.decode(p["d"].as_str()?).ok()?,
@@ -845,6 +898,12 @@ mod tests {
             Some(Payload::Data(u64::MAX, batch))
         );
         assert_eq!(unwrap(relayed.as_bytes(), "someone"), None);
+        let acked = |p: &str| {
+            let v = format!(r#"{{"colibriClass":"EndpointMessage","from":"x","msgPayload":{p}}}"#);
+            unwrap(v.as_bytes(), "x")
+        };
+        assert_eq!(acked(r#"{"t":"ack"}"#), Some(Payload::Ack));
+        assert_eq!(acked(r#"{"t":"ack","a":42}"#), Some(Payload::Acked(42)));
         assert_eq!(
             unwrap(br#"{"colibriClass":"ServerHello"}"#, "11223344"),
             None
