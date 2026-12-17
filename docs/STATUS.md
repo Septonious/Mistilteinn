@@ -45,7 +45,7 @@ the bridge** (no account, no worker). Steps:
 ### Progress (2026-12-17): link works through both bridges; ~5.5 Mbit/s per room
 
 Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 4 is the ignored test
-`carrier-sfu/tests/jitsi_live.rs` (run command in its header), which **still fails** on both servers.
+`carrier-sfu/tests/jitsi_live.rs` (run command in its header); it passes on both servers.
 
 - Confirmed live on both: anonymous login, focus request, MUC join, `session-initiate`. Both bridges
   offer SCTP DataChannels and no bridge WebSocket.
