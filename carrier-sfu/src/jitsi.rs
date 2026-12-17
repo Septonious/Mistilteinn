@@ -14,6 +14,7 @@
 //! shortcut: one peer per room (the first other occupant); use one room per client, or add
 //! per-endpoint links when a server must share a room.
 
+use std::net::{IpAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use roxmltree::{Document, Node};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
-use tokio::time::{interval, timeout, Instant};
+use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -45,6 +46,7 @@ const SEND_BUFFER: usize = 256 * 1024;
 const PING_EVERY: Duration = Duration::from_secs(10);
 const SIGNALING_DEAD: Duration = Duration::from_secs(30);
 const SYN_EVERY: Duration = Duration::from_millis(500);
+const CONFERENCE_RETRY: Duration = Duration::from_millis(500);
 
 const FEATURES: [&str; 11] = [
     "http://jabber.org/protocol/disco#info",
@@ -147,6 +149,7 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
         }
     };
 
+    let local_ip = route_to_bridge(&offer)?;
     let gathered = Arc::new(Notify::new());
     let (dc_tx, mut dc_rx) = mpsc::unbounded_channel();
     let pc = PeerConnectionBuilder::new()
@@ -154,7 +157,7 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
             gathered: gathered.clone(),
             dc_tx,
         }))
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .with_udp_addrs(vec![format!("{local_ip}:0")])
         .with_data_channel_send_buffer_limit(SEND_BUFFER)
         .build()
         .await
@@ -168,6 +171,8 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
     let accept = session_accept(&local.sdp, &sid, &xmpp.jid)
         .ok_or_else(|| wrtc_err("incomplete local SDP"))?;
     xmpp.iq("set", &focus, &accept).await?;
+
+    log::info!("session accepted from {local_ip}; waiting for the bridge's channel");
 
     // Keep answering signaling while the bridge brings the channel up.
     let dc = loop {
@@ -284,7 +289,10 @@ impl Driver {
         loop {
             tokio::select! {
                 event = dc.poll() => match event {
-                    Some(DataChannelEvent::OnOpen) => open = true,
+                    Some(DataChannelEvent::OnOpen) => {
+                        log::info!("channel open; greeting the peer");
+                        open = true;
+                    }
                     Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data, &self.peer) {
                         Some(Payload::Syn) => self.say("ack").await?,
                         Some(Payload::Ack) => if let Some(r) = ready.take() {
@@ -417,9 +425,18 @@ impl Xmpp {
             esc(&room),
             rand::random::<u128>()
         );
-        self.iq("set", &format!("focus.{}", cfg.domain), &ask)
-            .await?;
-        self.until(|e| matches!(e, Event::ConferenceReady)).await?;
+        let focus = format!("focus.{}", cfg.domain);
+        loop {
+            self.iq("set", &focus, &ask).await?;
+            let reply = self
+                .until(|e| matches!(e, Event::Conference { .. }))
+                .await?;
+            if reply == (Event::Conference { ready: true }) {
+                break;
+            }
+            // The focus is still setting the room up, e.g. because the peer asked just before us.
+            sleep(CONFERENCE_RETRY).await;
+        }
         self.occupant = format!("{room}/{nick}");
         self.send(format!(
             "<presence xmlns='jabber:client' to='{}'>\
@@ -518,7 +535,9 @@ enum Event {
     Features,
     LoggedIn,
     Bound(String),
-    ConferenceReady,
+    Conference {
+        ready: bool,
+    },
     Refused(String),
     JoinRefused,
     Joined(String),
@@ -581,8 +600,10 @@ fn parse(frame: &str) -> Event {
             let jid = root.descendants().find(|n| n.tag_name().name() == "jid");
             if let Some(jid) = jid.and_then(|n| n.text()) {
                 Event::Bound(jid.to_string())
-            } else if child(root, "conference").and_then(|c| c.attribute("ready")) == Some("true") {
-                Event::ConferenceReady
+            } else if let Some(c) = child(root, "conference") {
+                Event::Conference {
+                    ready: c.attribute("ready") == Some("true"),
+                }
             } else {
                 Event::Other
             }
@@ -665,6 +686,30 @@ fn offer_sdp(jingle: Node) -> Option<String> {
     Some(sdp)
 }
 
+/// The bridge media address in an offer: its public (srflx) candidate if listed, else the first.
+fn bridge_addr(offer: &str) -> Option<SocketAddrV4> {
+    let candidates: Vec<(bool, SocketAddrV4)> = offer
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=candidate:"))
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            let addr = SocketAddrV4::new(f.get(4)?.parse().ok()?, f.get(5)?.parse().ok()?);
+            Some((f.get(7) == Some(&"srflx"), addr))
+        })
+        .collect();
+    let public = candidates.iter().find(|(srflx, _)| *srflx);
+    public.or(candidates.first()).map(|(_, addr)| *addr)
+}
+
+/// The local address the OS routes to the bridge from, so ICE offers no tunnel or other dead
+/// interface. Connecting a UDP socket sends nothing.
+fn route_to_bridge(offer: &str) -> Result<IpAddr> {
+    let bridge = bridge_addr(offer).ok_or_else(|| wrtc_err("bridge offered no IPv4 candidate"))?;
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect(bridge)?;
+    Ok(socket.local_addr()?.ip())
+}
+
 /// Builds the `session-accept` carrying our transport from the local SDP answer.
 fn session_accept(sdp: &str, sid: &str, jid: &str) -> Option<String> {
     let field = |name: &str| sdp.lines().find_map(|l| l.strip_prefix(name));
@@ -741,6 +786,14 @@ mod tests {
         ));
         assert_eq!(offer.matches("a=candidate").count(), 1); // tcp is skipped
         assert_eq!(offer.matches("m=").count(), 1);
+        let private_first = offer.replace(
+            "a=candidate:2",
+            "a=candidate:1 1 udp 9 10.0.0.1 10000 typ host\r\na=candidate:2",
+        );
+        assert_eq!(
+            bridge_addr(&private_first),
+            Some("192.0.2.1:10000".parse().unwrap())
+        );
     }
 
     #[test]
@@ -777,6 +830,8 @@ mod tests {
         assert_eq!(p(""), Event::Joined("ab".into()));
         assert_eq!(p(" type='unavailable'"), Event::Left("ab".into()));
         assert_eq!(p(" type='error'"), Event::JoinRefused);
+        let pending = "<iq xmlns='jabber:client' type='result'><conference ready='false'/></iq>";
+        assert_eq!(parse(pending), Event::Conference { ready: false });
         assert_eq!(
             parse("<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><not-authorized/></failure>"),
             Event::Refused("not-authorized".into())

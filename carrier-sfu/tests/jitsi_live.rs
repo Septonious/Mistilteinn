@@ -105,6 +105,7 @@ async fn tcp_round_trips(config: JitsiConfig) {
 }
 
 async fn run(var: &str, layout: fn(&str, &str, Duration) -> JitsiConfig) {
+    let _ = env_logger::try_init(); // RUST_LOG=info shows how far the connection gets
     let host = std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"));
     let host = host
         .trim_start_matches("https://")

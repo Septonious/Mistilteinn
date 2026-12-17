@@ -27,7 +27,8 @@ use mistilteinn_transport::{Caps, Error, Result};
 use webrtc::data_channel::DataChannel;
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
-    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCSessionDescription,
+    RTCConfigurationBuilder, RTCIceConnectionState, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionState, RTCSessionDescription,
 };
 
 use crate::DataChannelLink;
@@ -66,7 +67,14 @@ impl PeerConnectionEventHandler for ConnHandler {
             self.gathered.notify_one();
         }
     }
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        log::info!("ICE {state:?}");
+    }
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        log::info!("peer connection {state:?}");
+    }
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        log::info!("data channel announced by the remote");
         let _ = self.dc_tx.send(dc);
     }
 }

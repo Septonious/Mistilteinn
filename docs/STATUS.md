@@ -51,11 +51,15 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
   offer SCTP DataChannels and no bridge WebSocket.
 - Fixed: advertising ICE `component=2` candidates made Jicofo end the session with "moving" right
   after `session-accept`. Only component 1 is sent now.
-- **Open:** the session now stays up but `connect` times out after 40 s. Not yet known whether ICE,
-  DTLS, SCTP, the bridge opening the channel, or the `syn`/`ack` exchange stalls. Next: log
-  `on_ice_connection_state_change` / `on_connection_state_change` and whether `on_data_channel` fires.
-  If it connects but no channel arrives, try creating the channel from our side. Dropping `sctpmap`
-  from the accept did not help (tried on server 1 only).
+- Fixed: two endpoints joining at once could hang, because the focus answers one of them
+  `ready='false'` while it creates the room. The request is now repeated until ready.
+- ICE binds only the interface that routes to the bridge (no tunnel candidates). ICE also connected
+  with the old `0.0.0.0` bind on server 2, so that was not the cause of the timeout.
+- **Open:** on both servers ICE, DTLS and SCTP (`Established`) come up, then the bridge never
+  announces a DataChannel and `connect` times out after 40 s. Two untested explanations: the bridge
+  expects the client to open the channel (one `create_data_channel` call), or it does not activate an
+  endpoint without media (ANet negotiates audio and sends Opus silence every 20 ms).
+- To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
 - Not measured yet: whether the bridge drops messages under bulk load. The link closes on a gap; if
   that happens, add windowed flow control.
 
