@@ -25,7 +25,6 @@ use tokio::sync::{mpsc, Notify};
 
 use mistilteinn_transport::{Caps, Error, Result};
 use webrtc::data_channel::DataChannel;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
     RTCConfigurationBuilder, RTCIceConnectionState, RTCIceGatheringState, RTCIceServer,
@@ -73,26 +72,6 @@ impl PeerConnectionEventHandler for ConnHandler {
     }
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         log::info!("peer connection {state:?}");
-    }
-    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        log::info!("remote track opened");
-        tokio::spawn(async move {
-            let (mut packets, mut bytes) = (0u64, 0usize);
-            while let Some(event) = track.poll().await {
-                if let TrackRemoteEvent::OnRtpPacket(p) = event {
-                    packets += 1;
-                    bytes += p.payload.len();
-                    if packets == 1 || packets % 50 == 0 {
-                        log::info!(
-                            "remote track: {packets} RTP packets, {bytes} payload bytes \
-                             (ssrc {}, pt {})",
-                            p.header.ssrc,
-                            p.header.payload_type
-                        );
-                    }
-                }
-            }
-        });
     }
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
         log::info!("data channel announced by the remote");
