@@ -1,0 +1,804 @@
+//! Jitsi carrier (spec §7): joins one Jitsi room anonymously and relays MT/1 batches to the other
+//! occupant through the room's bridge.
+//!
+//! Signaling is what a Jitsi web client does: XMPP over WebSocket, anonymous SASL, a focus
+//! `conference` request, MUC presence, then Jingle `session-initiate`/`session-accept`. The bridge
+//! opens an SCTP DataChannel; each batch travels on it as a base64 `EndpointMessage` addressed to the
+//! peer. Jicofo only starts a session once two occupants are present, so connecting waits for the
+//! peer.
+//!
+//! The bridge silently drops a message whose target has no open channel yet, so both ends exchange
+//! `syn`/`ack` before the link is returned, and every batch is numbered so that a later drop closes
+//! the link instead of corrupting the stream.
+//!
+//! shortcut: one peer per room (the first other occupant); use one room per client, or add
+//! per-endpoint links when a server must share a room.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use futures_util::{SinkExt, StreamExt};
+use roxmltree::{Document, Node};
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::time::{interval, timeout, Instant};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use mistilteinn_manager::Carrier;
+use mistilteinn_router::CarrierDesc;
+use mistilteinn_transport::{Caps, Error, Link, Result};
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, RTCSessionDescription};
+
+use crate::p2p::{wrtc_err, ConnHandler};
+use crate::{sfu_caps, SFU_MAX_MESSAGE};
+
+/// Largest MT/1 batch whose base64 `EndpointMessage` (with up to 256 bytes of envelope) still fits
+/// [`SFU_MAX_MESSAGE`].
+pub const JITSI_MAX_MESSAGE: usize = (SFU_MAX_MESSAGE - 256) / 4 * 3;
+
+const SEND_BUFFER: usize = 256 * 1024;
+const PING_EVERY: Duration = Duration::from_secs(10);
+const SIGNALING_DEAD: Duration = Duration::from_secs(30);
+const SYN_EVERY: Duration = Duration::from_millis(500);
+
+const FEATURES: [&str; 11] = [
+    "http://jabber.org/protocol/disco#info",
+    "urn:xmpp:jingle:1",
+    "urn:xmpp:jingle:apps:rtp:1",
+    "urn:xmpp:jingle:apps:rtp:audio",
+    "urn:xmpp:jingle:apps:rtp:video",
+    "urn:xmpp:jingle:transports:ice-udp:1",
+    "urn:xmpp:jingle:apps:dtls:0",
+    "urn:xmpp:jingle:transports:dtls-sctp:1",
+    "urn:ietf:rfc:5761",
+    "urn:ietf:rfc:5888",
+    "http://jitsi.org/json-encoded-sources",
+];
+
+/// Where and how to join.
+#[derive(Clone, Debug)]
+pub struct JitsiConfig {
+    /// Public hostname of the deployment.
+    pub host: String,
+    /// XMPP domain (often, but not always, `host`).
+    pub domain: String,
+    /// MUC component that hosts the rooms.
+    pub muc: String,
+    /// Room name; both endpoints use the same one.
+    pub room: String,
+    /// How long `connect` may take, including waiting for the peer to join.
+    pub wait: Duration,
+}
+
+impl JitsiConfig {
+    /// A package-installed deployment: the XMPP domain is the public hostname.
+    pub fn standard(host: &str, room: &str, wait: Duration) -> JitsiConfig {
+        JitsiConfig {
+            host: host.to_string(),
+            domain: host.to_string(),
+            muc: format!("conference.{host}"),
+            room: room.to_lowercase(),
+            wait,
+        }
+    }
+
+    /// A `docker-jitsi-meet` deployment: the XMPP domain is the internal `meet.jitsi`.
+    pub fn docker(host: &str, room: &str, wait: Duration) -> JitsiConfig {
+        JitsiConfig {
+            domain: "meet.jitsi".to_string(),
+            muc: "muc.meet.jitsi".to_string(),
+            ..Self::standard(host, room, wait)
+        }
+    }
+}
+
+/// A Jitsi room as a manager [`Carrier`].
+pub struct JitsiCarrier {
+    pub desc: CarrierDesc,
+    pub config: JitsiConfig,
+}
+
+#[async_trait]
+impl Carrier for JitsiCarrier {
+    fn desc(&self) -> CarrierDesc {
+        self.desc
+    }
+    async fn connect(&self) -> Result<Box<dyn Link>> {
+        Ok(Box::new(connect(&self.config).await?))
+    }
+}
+
+/// Joins the room, waits for the peer, and returns a link to it through the bridge.
+pub async fn connect(cfg: &JitsiConfig) -> Result<JitsiLink> {
+    timeout(cfg.wait, establish(cfg))
+        .await
+        .map_err(|_| wrtc_err("timed out joining the Jitsi room"))?
+}
+
+async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
+    let nick = format!("{:08x}", rand::random::<u32>());
+    let mut xmpp = Xmpp::login(cfg).await?;
+    xmpp.join(cfg, &nick).await?;
+
+    let mut peer: Option<String> = None;
+    let (peer, focus, sid, offer) = loop {
+        let frame = xmpp.recv().await?;
+        match parse(&frame) {
+            Event::Joined(n) if peer.is_none() && n != nick && n != "focus" => peer = Some(n),
+            Event::Left(n) if peer.as_ref() == Some(&n) => peer = None,
+            Event::Offer {
+                id,
+                from,
+                sid,
+                offer,
+            } => {
+                xmpp.ack(&id, &from).await?;
+                // A session only starts with two occupants, whose presence precedes the offer.
+                let peer = peer.ok_or_else(|| wrtc_err("session offered without a peer"))?;
+                break (peer, from, sid, offer);
+            }
+            Event::JoinRefused => return Err(wrtc_err("room refused the join")),
+            other => xmpp.answer(other).await?,
+        }
+    };
+
+    let gathered = Arc::new(Notify::new());
+    let (dc_tx, mut dc_rx) = mpsc::unbounded_channel();
+    let pc = PeerConnectionBuilder::new()
+        .with_handler(Arc::new(ConnHandler {
+            gathered: gathered.clone(),
+            dc_tx,
+        }))
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .with_data_channel_send_buffer_limit(SEND_BUFFER)
+        .build()
+        .await
+        .map_err(wrtc_err)?;
+    let offer = RTCSessionDescription::offer(offer).map_err(wrtc_err)?;
+    pc.set_remote_description(offer).await.map_err(wrtc_err)?;
+    let answer = pc.create_answer(None).await.map_err(wrtc_err)?;
+    pc.set_local_description(answer).await.map_err(wrtc_err)?;
+    gathered.notified().await;
+    let local = pc.local_description().await.ok_or(Error::Closed)?;
+    let accept = session_accept(&local.sdp, &sid, &xmpp.jid)
+        .ok_or_else(|| wrtc_err("incomplete local SDP"))?;
+    xmpp.iq("set", &focus, &accept).await?;
+
+    // Keep answering signaling while the bridge brings the channel up.
+    let dc = loop {
+        tokio::select! {
+            dc = dc_rx.recv() => break dc.ok_or(Error::Closed)?,
+            frame = xmpp.recv() => match parse(&frame?) {
+                Event::Terminated { .. } => return Err(wrtc_err("focus ended the session")),
+                other => xmpp.answer(other).await?,
+            },
+        }
+    };
+
+    let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let closer = Closer(Arc::new(Notify::new()));
+    tokio::spawn(
+        Driver {
+            xmpp,
+            dc: dc.clone(),
+            pc: Arc::new(pc),
+            peer: peer.clone(),
+            msg_tx,
+            next: 0,
+        }
+        .run(closer.0.clone(), ready_tx),
+    );
+    ready_rx.await.map_err(|_| Error::Closed)?;
+    Ok(JitsiLink {
+        dc,
+        peer,
+        sent: AsyncMutex::new(0),
+        rx: AsyncMutex::new(msg_rx),
+        closer,
+    })
+}
+
+/// Tells the driver to leave the room, also when a half-built or live link is simply dropped.
+struct Closer(Arc<Notify>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// An MT/1 [`Link`] to one other occupant of a Jitsi room, relayed by the bridge.
+pub struct JitsiLink {
+    dc: Arc<dyn DataChannel>,
+    peer: String,
+    sent: AsyncMutex<u64>,
+    rx: AsyncMutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    closer: Closer,
+}
+
+#[async_trait]
+impl Link for JitsiLink {
+    fn caps(&self) -> Caps {
+        Caps {
+            max_message: JITSI_MAX_MESSAGE,
+            ..sfu_caps("jitsi")
+        }
+    }
+
+    async fn send(&self, msg: &[u8]) -> Result<()> {
+        if msg.len() > JITSI_MAX_MESSAGE {
+            return Err(wrtc_err("message exceeds Jitsi max_message"));
+        }
+        // Held across the send so numbering matches wire order.
+        let mut sent = self.sent.lock().await;
+        let text = envelope(&self.peer, json!({"n": *sent, "d": B64.encode(msg)}));
+        self.dc.send_text(&text).await.map_err(|_| Error::Closed)?;
+        *sent += 1;
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>> {
+        self.rx.lock().await.recv().await.ok_or(Error::Closed)
+    }
+
+    async fn close(&self) {
+        self.closer.0.notify_one();
+    }
+}
+
+/// Owns the room membership for a link's lifetime: signaling keepalive plus the channel's events.
+struct Driver {
+    xmpp: Xmpp,
+    dc: Arc<dyn DataChannel>,
+    pc: Arc<dyn PeerConnection>,
+    peer: String,
+    msg_tx: mpsc::UnboundedSender<Vec<u8>>,
+    next: u64,
+}
+
+impl Driver {
+    async fn run(mut self, close: Arc<Notify>, ready: oneshot::Sender<()>) {
+        tokio::select! {
+            _ = close.notified() => {}
+            _ = self.drive(ready) => {}
+        }
+        let _ = self.dc.close().await;
+        let _ = self.pc.close().await;
+        self.xmpp.leave().await;
+    }
+
+    /// Runs until anything makes the link unusable.
+    async fn drive(&mut self, ready: oneshot::Sender<()>) -> Result<()> {
+        let mut ready = Some(ready);
+        let mut open = false;
+        let mut syn = interval(SYN_EVERY);
+        let mut ping = interval(PING_EVERY);
+        let mut heard = Instant::now();
+        let dc = self.dc.clone();
+        loop {
+            tokio::select! {
+                event = dc.poll() => match event {
+                    Some(DataChannelEvent::OnOpen) => open = true,
+                    Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data, &self.peer) {
+                        Some(Payload::Syn) => self.say("ack").await?,
+                        Some(Payload::Ack) => if let Some(r) = ready.take() {
+                            let _ = r.send(());
+                        },
+                        Some(Payload::Data(n, data)) => {
+                            if n != self.next {
+                                return Err(wrtc_err("the bridge dropped a message"));
+                            }
+                            self.next += 1;
+                            self.msg_tx.send(data).map_err(|_| Error::Closed)?;
+                        }
+                        None => {} // the bridge's own notifications
+                    },
+                    Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
+                        return Err(Error::Closed);
+                    }
+                    _ => {}
+                },
+                _ = syn.tick(), if open && ready.is_some() => self.say("syn").await?,
+                _ = ping.tick() => {
+                    if heard.elapsed() > SIGNALING_DEAD {
+                        return Err(wrtc_err("signaling went silent"));
+                    }
+                    let domain = self.xmpp.domain.clone();
+                    self.xmpp.iq("get", &domain, "<ping xmlns='urn:xmpp:ping'/>").await?;
+                },
+                frame = self.xmpp.recv() => {
+                    heard = Instant::now();
+                    match parse(&frame?) {
+                        Event::Left(n) if n == self.peer => return Err(Error::Closed),
+                        Event::Terminated { .. } => return Err(Error::Closed),
+                        other => self.xmpp.answer(other).await?,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn say(&self, what: &str) -> Result<()> {
+        let text = envelope(&self.peer, json!({ "t": what }));
+        self.dc.send_text(&text).await.map_err(wrtc_err)
+    }
+}
+
+// ---- EndpointMessage framing ----
+
+#[derive(Debug, PartialEq)]
+enum Payload {
+    Syn,
+    Ack,
+    Data(u64, Vec<u8>),
+}
+
+fn envelope(to: &str, payload: Value) -> String {
+    json!({"colibriClass": "EndpointMessage", "to": to, "msgPayload": payload}).to_string()
+}
+
+/// The payload of an `EndpointMessage` from `peer`; `None` for anything else.
+fn unwrap(raw: &[u8], peer: &str) -> Option<Payload> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    if v["colibriClass"] != "EndpointMessage" || v["from"] != peer {
+        return None;
+    }
+    let p = &v["msgPayload"];
+    match p["t"].as_str() {
+        Some("syn") => Some(Payload::Syn),
+        Some("ack") => Some(Payload::Ack),
+        _ => Some(Payload::Data(
+            p["n"].as_u64()?,
+            B64.decode(p["d"].as_str()?).ok()?,
+        )),
+    }
+}
+
+// ---- XMPP ----
+
+struct Xmpp {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    domain: String,
+    jid: String,
+    occupant: String,
+    next_id: u64,
+}
+
+impl Xmpp {
+    async fn login(cfg: &JitsiConfig) -> Result<Xmpp> {
+        let mut req = format!("wss://{}/xmpp-websocket?room={}", cfg.host, cfg.room)
+            .into_client_request()
+            .map_err(wrtc_err)?;
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("xmpp"));
+        let (ws, _) = connect_async(req).await.map_err(wrtc_err)?;
+        let mut x = Xmpp {
+            ws,
+            domain: cfg.domain.clone(),
+            jid: String::new(),
+            occupant: String::new(),
+            next_id: 0,
+        };
+        let open = format!(
+            "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='{}' version='1.0'/>",
+            esc(&cfg.domain)
+        );
+        x.send(open.clone()).await?;
+        x.until(|e| matches!(e, Event::Features)).await?;
+        x.send(
+            "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='ANONYMOUS'/>".to_string(),
+        )
+        .await?;
+        x.until(|e| matches!(e, Event::LoggedIn)).await?;
+        x.send(open).await?;
+        x.until(|e| matches!(e, Event::Features)).await?;
+        x.send(
+            "<iq xmlns='jabber:client' type='set' id='bind'>\
+             <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></iq>"
+                .to_string(),
+        )
+        .await?;
+        if let Event::Bound(jid) = x.until(|e| matches!(e, Event::Bound(_))).await? {
+            x.jid = jid;
+        }
+        Ok(x)
+    }
+
+    async fn join(&mut self, cfg: &JitsiConfig, nick: &str) -> Result<()> {
+        let room = format!("{}@{}", cfg.room, cfg.muc);
+        let ask = format!(
+            "<conference xmlns='http://jitsi.org/protocol/focus' room='{}' machine-uid='{:032x}'/>",
+            esc(&room),
+            rand::random::<u128>()
+        );
+        self.iq("set", &format!("focus.{}", cfg.domain), &ask)
+            .await?;
+        self.until(|e| matches!(e, Event::ConferenceReady)).await?;
+        self.occupant = format!("{room}/{nick}");
+        self.send(format!(
+            "<presence xmlns='jabber:client' to='{}'>\
+             <x xmlns='http://jabber.org/protocol/muc'/></presence>",
+            esc(&self.occupant)
+        ))
+        .await
+    }
+
+    async fn leave(&mut self) {
+        let bye = format!(
+            "<presence xmlns='jabber:client' type='unavailable' to='{}'/>",
+            esc(&self.occupant)
+        );
+        let _ = self.send(bye).await;
+        let _ = self.ws.close(None).await;
+    }
+
+    async fn send(&mut self, stanza: String) -> Result<()> {
+        self.ws
+            .send(Message::text(stanza))
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
+    async fn iq(&mut self, kind: &str, to: &str, body: &str) -> Result<()> {
+        self.next_id += 1;
+        let iq = format!(
+            "<iq xmlns='jabber:client' type='{kind}' id='q{}' to='{}'>{body}</iq>",
+            self.next_id,
+            esc(to)
+        );
+        self.send(iq).await
+    }
+
+    async fn ack(&mut self, id: &str, to: &str) -> Result<()> {
+        self.reply(id, to, "").await
+    }
+
+    async fn reply(&mut self, id: &str, to: &str, body: &str) -> Result<()> {
+        self.send(format!(
+            "<iq xmlns='jabber:client' type='result' id='{}' to='{}'>{body}</iq>",
+            esc(id),
+            esc(to)
+        ))
+        .await
+    }
+
+    async fn recv(&mut self) -> Result<String> {
+        loop {
+            match self.ws.next().await {
+                Some(Ok(Message::Text(t))) => return Ok(t.to_string()),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(Error::Closed),
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// Reads until `want`, failing on any refusal.
+    async fn until(&mut self, want: fn(&Event) -> bool) -> Result<Event> {
+        loop {
+            let frame = self.recv().await?;
+            match parse(&frame) {
+                e if want(&e) => return Ok(e),
+                Event::Refused(why) => return Err(wrtc_err(format!("Jitsi refused: {why}"))),
+                other => self.answer(other).await?,
+            }
+        }
+    }
+
+    /// Gives the server the reply it expects to requests that do not otherwise concern us.
+    async fn answer(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Disco { id, from, node } => {
+                let node = node.map_or(String::new(), |n| format!(" node='{}'", esc(&n)));
+                let features: String = FEATURES
+                    .iter()
+                    .map(|f| format!("<feature var='{f}'/>"))
+                    .collect();
+                let body = format!(
+                    "<query xmlns='http://jabber.org/protocol/disco#info'{node}>\
+                     <identity category='client' type='web'/>{features}</query>"
+                );
+                self.reply(&id, &from, &body).await
+            }
+            Event::Request { id, from }
+            | Event::Terminated { id, from }
+            | Event::Offer { id, from, .. } => self.ack(&id, &from).await,
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Features,
+    LoggedIn,
+    Bound(String),
+    ConferenceReady,
+    Refused(String),
+    JoinRefused,
+    Joined(String),
+    Left(String),
+    Offer {
+        id: String,
+        from: String,
+        sid: String,
+        offer: String,
+    },
+    Terminated {
+        id: String,
+        from: String,
+    },
+    Disco {
+        id: String,
+        from: String,
+        node: Option<String>,
+    },
+    Request {
+        id: String,
+        from: String,
+    },
+    Other,
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&apos;")
+        .replace('"', "&quot;")
+}
+
+fn child<'a>(n: Node<'a, 'a>, name: &str) -> Option<Node<'a, 'a>> {
+    n.children().find(|c| c.tag_name().name() == name)
+}
+
+fn parse(frame: &str) -> Event {
+    let Ok(doc) = Document::parse(frame) else {
+        return Event::Other;
+    };
+    let root = doc.root_element();
+    let attr = |name: &str| root.attribute(name).unwrap_or_default().to_string();
+    let (id, from) = (attr("id"), attr("from"));
+    match (root.tag_name().name(), root.attribute("type")) {
+        ("features", _) => Event::Features,
+        ("success", _) => Event::LoggedIn,
+        ("failure" | "error" | "close", _) | ("iq", Some("error")) => {
+            let why = root.descendants().rfind(Node::is_element);
+            Event::Refused(why.map_or(String::new(), |n| n.tag_name().name().to_string()))
+        }
+        ("presence", Some("error")) => Event::JoinRefused,
+        ("presence", kind) => match from.split_once('/') {
+            Some((_, nick)) if kind == Some("unavailable") => Event::Left(nick.to_string()),
+            Some((_, nick)) => Event::Joined(nick.to_string()),
+            None => Event::Other,
+        },
+        ("iq", Some("result")) => {
+            let jid = root.descendants().find(|n| n.tag_name().name() == "jid");
+            if let Some(jid) = jid.and_then(|n| n.text()) {
+                Event::Bound(jid.to_string())
+            } else if child(root, "conference").and_then(|c| c.attribute("ready")) == Some("true") {
+                Event::ConferenceReady
+            } else {
+                Event::Other
+            }
+        }
+        ("iq", Some("get" | "set")) => {
+            if let Some(q) = child(root, "query") {
+                let node = q.attribute("node").map(str::to_string);
+                return Event::Disco { id, from, node };
+            }
+            let Some(jingle) = child(root, "jingle") else {
+                return Event::Request { id, from };
+            };
+            match jingle.attribute("action") {
+                Some("session-initiate") => match offer_sdp(jingle) {
+                    Some(offer) => Event::Offer {
+                        id,
+                        from,
+                        sid: jingle.attribute("sid").unwrap_or_default().to_string(),
+                        offer,
+                    },
+                    None => Event::Request { id, from },
+                },
+                Some("session-terminate") => Event::Terminated { id, from },
+                _ => Event::Request { id, from },
+            }
+        }
+        _ => Event::Other,
+    }
+}
+
+// ---- Jingle <-> SDP (data channel only) ----
+
+/// An attribute safe to splice into an SDP line.
+fn token<'a>(n: Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    n.attribute(name)
+        .filter(|v| !v.is_empty() && !v.contains(|c: char| c.is_whitespace() || c.is_control()))
+}
+
+/// Builds a data-only SDP offer from the `data` content of a `session-initiate`.
+fn offer_sdp(jingle: Node) -> Option<String> {
+    let t = jingle
+        .children()
+        .filter(|c| c.tag_name().name() == "content")
+        .filter_map(|c| child(c, "transport"))
+        .find(|t| child(*t, "sctpmap").is_some())?;
+    let fp = child(t, "fingerprint")?;
+    let digest = fp.text()?.trim();
+    if digest.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE data\r\n\
+         m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:data\r\n\
+         a=ice-ufrag:{}\r\na=ice-pwd:{}\r\na=fingerprint:{} {digest}\r\na=setup:{}\r\n\
+         a=sctp-port:{}\r\n",
+        token(t, "ufrag")?,
+        token(t, "pwd")?,
+        token(fp, "hash")?,
+        token(fp, "setup")?,
+        token(child(t, "sctpmap")?, "number")?,
+    );
+    for c in t.children().filter(|c| c.tag_name().name() == "candidate") {
+        if token(c, "protocol") != Some("udp") {
+            continue;
+        }
+        sdp += &format!(
+            "a=candidate:{} {} udp {} {} {} typ {}",
+            token(c, "foundation")?,
+            token(c, "component")?,
+            token(c, "priority")?,
+            token(c, "ip")?,
+            token(c, "port")?,
+            token(c, "type")?,
+        );
+        if let (Some(addr), Some(port)) = (token(c, "rel-addr"), token(c, "rel-port")) {
+            sdp += &format!(" raddr {addr} rport {port}");
+        }
+        sdp += "\r\n";
+    }
+    Some(sdp)
+}
+
+/// Builds the `session-accept` carrying our transport from the local SDP answer.
+fn session_accept(sdp: &str, sid: &str, jid: &str) -> Option<String> {
+    let field = |name: &str| sdp.lines().find_map(|l| l.strip_prefix(name));
+    let (hash, digest) = field("a=fingerprint:")?.split_once(' ')?;
+    let mut candidates = String::new();
+    for (i, line) in sdp
+        .lines()
+        .filter_map(|l| l.strip_prefix("a=candidate:"))
+        .enumerate()
+    {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // The bridge muxes RTCP, so only component 1 exists.
+        let [foundation, "1", protocol, priority, ip, port, "typ", kind, ..] = f[..] else {
+            continue;
+        };
+        candidates += &format!(
+            "<candidate id='c{i}' generation='0' network='0' foundation='{}' component='1' \
+             protocol='{}' priority='{}' ip='{}' port='{}' type='{}'/>",
+            esc(foundation),
+            esc(&protocol.to_lowercase()),
+            esc(priority),
+            esc(ip),
+            esc(port),
+            esc(kind)
+        );
+    }
+    Some(format!(
+        "<jingle xmlns='urn:xmpp:jingle:1' action='session-accept' sid='{}' responder='{}'>\
+         <content name='data' creator='initiator' senders='both'>\
+         <description xmlns='urn:xmpp:jingle:apps:rtp:1' media='application'/>\
+         <transport xmlns='urn:xmpp:jingle:transports:ice-udp:1' ufrag='{}' pwd='{}'>\
+         <rtcp-mux/><fingerprint xmlns='urn:xmpp:jingle:apps:dtls:0' hash='{}' setup='{}'>{}</fingerprint>\
+         <sctpmap xmlns='urn:xmpp:jingle:transports:dtls-sctp:1' number='5000' \
+         protocol='webrtc-datachannel' streams='1024'/>{candidates}</transport></content></jingle>",
+        esc(sid),
+        esc(jid),
+        esc(field("a=ice-ufrag:")?),
+        esc(field("a=ice-pwd:")?),
+        esc(hash),
+        esc(field("a=setup:")?),
+        esc(digest),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INITIATE: &str = "<iq xmlns='jabber:client' type='set' id='i&amp;1' from='r@muc/focus'>\
+        <jingle xmlns='urn:xmpp:jingle:1' action='session-initiate' sid='s1'>\
+        <content name='audio'><transport xmlns='urn:xmpp:jingle:transports:ice-udp:1' ufrag='no' pwd='no'/></content>\
+        <content name='data'><transport xmlns='urn:xmpp:jingle:transports:ice-udp:1' ufrag='uf' pwd='pw'>\
+        <fingerprint xmlns='urn:xmpp:jingle:apps:dtls:0' hash='sha-256' setup='actpass'>AA:BB</fingerprint>\
+        <sctpmap xmlns='urn:xmpp:jingle:transports:dtls-sctp:1' number='5000'/>\
+        <candidate protocol='udp' priority='9' ip='192.0.2.1' port='10000' component='1' foundation='2' type='srflx' rel-addr='10.0.0.1' rel-port='10000'/>\
+        <candidate protocol='tcp' priority='9' ip='192.0.2.1' port='443' component='1' foundation='3' type='host'/>\
+        </transport></content></jingle></iq>";
+
+    #[test]
+    fn session_initiate_becomes_data_only_offer() {
+        let Event::Offer {
+            id,
+            from,
+            sid,
+            offer,
+        } = parse(INITIATE)
+        else {
+            panic!("not an offer");
+        };
+        assert_eq!((&*id, &*from, &*sid), ("i&1", "r@muc/focus", "s1"));
+        assert!(offer.contains("a=ice-ufrag:uf\r\na=ice-pwd:pw\r\na=fingerprint:sha-256 AA:BB\r\n"));
+        assert!(offer.contains(
+            "a=candidate:2 1 udp 9 192.0.2.1 10000 typ srflx raddr 10.0.0.1 rport 10000\r\n"
+        ));
+        assert_eq!(offer.matches("a=candidate").count(), 1); // tcp is skipped
+        assert_eq!(offer.matches("m=").count(), 1);
+    }
+
+    #[test]
+    fn sdp_injection_is_rejected() {
+        let evil = INITIATE.replace("ufrag='uf'", "ufrag='uf&#13;&#10;a=x'");
+        assert!(matches!(parse(&evil), Event::Request { .. }));
+    }
+
+    #[test]
+    fn answer_becomes_session_accept() {
+        let sdp = "v=0\r\na=ice-ufrag:u<1\r\na=ice-pwd:p\r\na=fingerprint:sha-256 CC:DD\r\n\
+                   a=setup:active\r\na=candidate:7 1 UDP 5 192.0.2.9 4000 typ host\r\n";
+        let xml = session_accept(sdp, "s1", "me@x/y").unwrap();
+        let doc = Document::parse(&xml).unwrap();
+        let get = |name: &str| {
+            doc.descendants()
+                .find(|n| n.tag_name().name() == name)
+                .unwrap()
+        };
+        assert_eq!(get("transport").attribute("ufrag"), Some("u<1"));
+        assert_eq!(get("fingerprint").text(), Some("CC:DD"));
+        assert_eq!(get("candidate").attribute("protocol"), Some("udp"));
+        assert_eq!(get("candidate").attribute("ip"), Some("192.0.2.9"));
+        assert!(session_accept("v=0\r\n", "s", "j").is_none());
+    }
+
+    #[test]
+    fn presence_and_refusals() {
+        let p = |t: &str| {
+            parse(&format!(
+                "<presence xmlns='jabber:client' from='r@m/ab'{t}/>"
+            ))
+        };
+        assert_eq!(p(""), Event::Joined("ab".into()));
+        assert_eq!(p(" type='unavailable'"), Event::Left("ab".into()));
+        assert_eq!(p(" type='error'"), Event::JoinRefused);
+        assert_eq!(
+            parse("<failure xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><not-authorized/></failure>"),
+            Event::Refused("not-authorized".into())
+        );
+    }
+
+    #[test]
+    fn endpoint_message_roundtrip_fits_the_bridge() {
+        let batch = vec![0xA5; JITSI_MAX_MESSAGE];
+        let sent = envelope("aabbccdd", json!({"n": u64::MAX, "d": B64.encode(&batch)}));
+        let mut v: Value = serde_json::from_str(&sent).unwrap();
+        v["from"] = "11223344".into(); // the bridge stamps the sender
+        let relayed = v.to_string();
+        assert!(relayed.len() <= SFU_MAX_MESSAGE);
+        assert_eq!(
+            unwrap(relayed.as_bytes(), "11223344"),
+            Some(Payload::Data(u64::MAX, batch))
+        );
+        assert_eq!(unwrap(relayed.as_bytes(), "someone"), None);
+        assert_eq!(
+            unwrap(br#"{"colibriClass":"ServerHello"}"#, "11223344"),
+            None
+        );
+    }
+}

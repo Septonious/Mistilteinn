@@ -50,13 +50,13 @@ pub trait Signaling: Send {
     async fn recv_remote(&mut self) -> Result<String>;
 }
 
-fn wrtc_err<E: std::fmt::Display>(e: E) -> Error {
+pub(crate) fn wrtc_err<E: std::fmt::Display>(e: E) -> Error {
     Error::Io(std::io::Error::other(e.to_string()))
 }
 
-struct ConnHandler {
-    gathered: Arc<Notify>,
-    dc_tx: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
+pub(crate) struct ConnHandler {
+    pub(crate) gathered: Arc<Notify>,
+    pub(crate) dc_tx: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
 }
 
 #[async_trait]

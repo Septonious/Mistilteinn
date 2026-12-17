@@ -42,6 +42,23 @@ the bridge** (no account, no worker). Steps:
 4. Run two endpoints (both on this VPS) in one room; drive `relay` across them and confirm a TCP
    stream round-trips through the bridge.
 
+### Progress (2026-12-17): in progress, no live link yet
+
+Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 4 is the ignored test
+`carrier-sfu/tests/jitsi_live.rs` (run command in its header), which **still fails** on both servers.
+
+- Confirmed live on both: anonymous login, focus request, MUC join, `session-initiate`. Both bridges
+  offer SCTP DataChannels and no bridge WebSocket.
+- Fixed: advertising ICE `component=2` candidates made Jicofo end the session with "moving" right
+  after `session-accept`. Only component 1 is sent now.
+- **Open:** the session now stays up but `connect` times out after 40 s. Not yet known whether ICE,
+  DTLS, SCTP, the bridge opening the channel, or the `syn`/`ack` exchange stalls. Next: log
+  `on_ice_connection_state_change` / `on_connection_state_change` and whether `on_data_channel` fires.
+  If it connects but no channel arrives, try creating the channel from our side. Dropping `sctpmap`
+  from the accept did not help (tried on server 1 only).
+- Not measured yet: whether the bridge drops messages under bulk load. The link closes on a gap; if
+  that happens, add windowed flow control.
+
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never
 committed), and native webrtc-rs + **ktalk** signaling joins them anonymously for the data path.
 

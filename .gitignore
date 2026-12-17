@@ -10,3 +10,6 @@ worker/profiles/
 
 # Logs / scratch
 *.log
+
+# Local credentials and domains (never commit)
+/env

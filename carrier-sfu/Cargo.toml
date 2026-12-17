@@ -5,11 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+mistilteinn-manager = { path = "../manager" }
+mistilteinn-router = { path = "../router" }
 mistilteinn-transport = { path = "../transport" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["sync", "rt", "macros", "time", "net", "io-util"] }
 bytes = "1"
 webrtc = "0.21.4"
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rand = "0.10"
+roxmltree = "0.21"
+serde_json = "1"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+mistilteinn-core = { path = "../core" }
+mistilteinn-mux = { path = "../mux" }
+mistilteinn-relay = { path = "../relay" }
 
 [lints.rust]
 unsafe_code = "forbid"
