@@ -55,13 +55,13 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
   `ready='false'` while it creates the room. The request is now repeated until ready.
 - ICE binds only the interface that routes to the bridge (no tunnel candidates). ICE also connected
   with the old `0.0.0.0` bind on server 2, so that was not the cause of the timeout.
-- **Open:** on both servers ICE, DTLS and SCTP (`Established`) come up, then the bridge never
-  announces a DataChannel and `connect` times out after 40 s. Two untested explanations: the bridge
-  expects the client to open the channel (one `create_data_channel` call), or it does not activate an
-  endpoint without media (ANet negotiates audio and sends Opus silence every 20 ms).
+- Fixed: the bridge never opens the DataChannel; the client must. We now create
+  `"JVB data channel"` ourselves. On both servers: join in ~1.2 s, MT/1 handshake and TCP ping
+  through the relay work (median round trip ~49 ms on server 1).
+- **Open:** under bulk load the bridge drops `EndpointMessage`s; the link sees the gap in its
+  numbering and closes ("the bridge dropped a message"). Next: windowed flow control in `JitsiLink`
+  (cap unacknowledged bytes, peer acks cumulatively), then measure throughput.
 - To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
-- Not measured yet: whether the bridge drops messages under bulk load. The link closes on a gap; if
-  that happens, add windowed flow control.
 
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never
 committed), and native webrtc-rs + **ktalk** signaling joins them anonymously for the data path.

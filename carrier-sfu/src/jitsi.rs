@@ -151,7 +151,7 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
 
     let local_ip = route_to_bridge(&offer)?;
     let gathered = Arc::new(Notify::new());
-    let (dc_tx, mut dc_rx) = mpsc::unbounded_channel();
+    let (dc_tx, _dc_rx) = mpsc::unbounded_channel();
     let pc = PeerConnectionBuilder::new()
         .with_handler(Arc::new(ConnHandler {
             gathered: gathered.clone(),
@@ -166,24 +166,18 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
     pc.set_remote_description(offer).await.map_err(wrtc_err)?;
     let answer = pc.create_answer(None).await.map_err(wrtc_err)?;
     pc.set_local_description(answer).await.map_err(wrtc_err)?;
+    // The bridge does not open the channel itself, so we do; the label is the one Jitsi web uses.
+    let dc = pc
+        .create_data_channel("JVB data channel", None)
+        .await
+        .map_err(wrtc_err)?;
     gathered.notified().await;
     let local = pc.local_description().await.ok_or(Error::Closed)?;
     let accept = session_accept(&local.sdp, &sid, &xmpp.jid)
         .ok_or_else(|| wrtc_err("incomplete local SDP"))?;
     xmpp.iq("set", &focus, &accept).await?;
 
-    log::info!("session accepted from {local_ip}; waiting for the bridge's channel");
-
-    // Keep answering signaling while the bridge brings the channel up.
-    let dc = loop {
-        tokio::select! {
-            dc = dc_rx.recv() => break dc.ok_or(Error::Closed)?,
-            frame = xmpp.recv() => match parse(&frame?) {
-                Event::Terminated { .. } => return Err(wrtc_err("focus ended the session")),
-                other => xmpp.answer(other).await?,
-            },
-        }
-    };
+    log::info!("session accepted from {local_ip}; opening the bridge channel");
 
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -270,8 +264,8 @@ struct Driver {
 impl Driver {
     async fn run(mut self, close: Arc<Notify>, ready: oneshot::Sender<()>) {
         tokio::select! {
-            _ = close.notified() => {}
-            _ = self.drive(ready) => {}
+            _ = close.notified() => log::info!("link closed locally"),
+            r = self.drive(ready) => log::info!("link ended: {:?}", r.err()),
         }
         let _ = self.dc.close().await;
         let _ = self.pc.close().await;
