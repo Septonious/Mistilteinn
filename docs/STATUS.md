@@ -42,7 +42,7 @@ the bridge** (no account, no worker). Steps:
 4. Run two endpoints (both on this VPS) in one room; drive `relay` across them and confirm a TCP
    stream round-trips through the bridge.
 
-### Progress (2026-12-17): in progress, no live link yet
+### Progress (2026-12-17): link relays through both bridges; bulk transfer fails
 
 Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 4 is the ignored test
 `carrier-sfu/tests/jitsi_live.rs` (run command in its header), which **still fails** on both servers.
@@ -57,10 +57,24 @@ Steps 1-3 are written in `carrier-sfu/src/jitsi.rs` (unit-tested offline); step 
   with the old `0.0.0.0` bind on server 2, so that was not the cause of the timeout.
 - Fixed: the bridge never opens the DataChannel; the client must. We now create
   `"JVB data channel"` ourselves. On both servers: join in ~1.2 s, MT/1 handshake and TCP ping
-  through the relay work (median round trip ~49 ms on server 1).
+  through the relay work.
+- Last live run (commit `e7dcef2`), same sequence on both servers: ICE Checking → Connected; peer
+  connection (DTLS) Connecting → Connected; SCTP Established; our channel opens; `syn`/`ack` done;
+  MT/1 handshake; 20 TCP ping/pong round trips; then a numbering gap during the 8 MiB upload closes
+  the link.
+
+  | | join | TCP round trip, median (max) |
+  |---|---|---|
+  | server 1 (`JITSI_DOMAIN1`, docker) | 1.2 s | 49 ms (51 ms) |
+  | server 2 (`JITSI_DOMAIN2`, standard) | 1.3 s | 91 ms (93 ms) |
 - **Open:** under bulk load the bridge drops `EndpointMessage`s; the link sees the gap in its
   numbering and closes ("the bridge dropped a message"). Next: windowed flow control in `JitsiLink`
   (cap unacknowledged bytes, peer acks cumulatively), then measure throughput.
+- Questions for analysis: how many bytes or messages pass before the first drop; whether the drop
+  is at the bridge's receive or send side (the JVB log at that moment was not captured: no shell
+  access to the servers from the dev VPS; read it on the hosts via `docker logs` for the JVB
+  container on server 1, `/var/log/jitsi/jvb.log` on server 2); whether JVB treats a data-only
+  endpoint (no audio track) differently under load.
 - To see the stages: `RUST_LOG=warn,mistilteinn_carrier_sfu=info,rtc_sctp=debug` with the live test.
 
 Then **Kontur**: the `worker/` provisions/reuses rooms (needs credentials via `KONTUR_*` env, never
