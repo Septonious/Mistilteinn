@@ -41,5 +41,14 @@ test('snapshot reports per-space state without secrets', () => {
     const c = new RoomCache();
     c.set('a.ktalk.ru', 'https://a.ktalk.ru/r');
     c.markDead('a.ktalk.ru');
-    assert.deepEqual(c.snapshot(), [{ space: 'a.ktalk.ru', url: 'https://a.ktalk.ru/r', dead: true }]);
+    assert.deepEqual(c.snapshot(),
+        [{ account: undefined, space: 'a.ktalk.ru', url: 'https://a.ktalk.ru/r', dead: true }]);
+});
+
+test('snapshot tags each space with its account when given a map', () => {
+    const c = new RoomCache();
+    c.set('a.ktalk.ru', 'https://a.ktalk.ru/r');
+    const account = new Map([['a.ktalk.ru', 'account1']]);
+    assert.deepEqual(c.snapshot(account),
+        [{ account: 'account1', space: 'a.ktalk.ru', url: 'https://a.ktalk.ru/r', dead: false }]);
 });

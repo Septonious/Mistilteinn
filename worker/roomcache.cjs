@@ -37,9 +37,11 @@ class RoomCache {
         this.rooms.delete(space);
     }
 
-    // Current per-space state, for status reporting (no secrets).
-    snapshot() {
-        return [...this.rooms].map(([space, r]) => ({ space, url: r.url, dead: r.dead }));
+    // Current per-space state, for status reporting (no secrets). `account`, if given, maps a space
+    // to its account label.
+    snapshot(account) {
+        return [...this.rooms].map(([space, r]) =>
+            ({ account: account?.get(space), space, url: r.url, dead: r.dead }));
     }
 }
 

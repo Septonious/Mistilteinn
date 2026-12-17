@@ -1,16 +1,22 @@
 'use strict';
 
-// Production Kontur provisioning worker (spec §10). A long-running child of the Mistilteinn server:
-// one authenticated headless-Chromium context per account, one page per space, handing out stable
-// room URLs on request and never joining the data path (the native endpoints carry traffic).
+// Kontur provisioning worker (spec §10). A long-running child of the Mistilteinn server: one
+// authenticated headless-Chromium context per account, spaces discovered dynamically after login,
+// and one meeting room provisioned per space. It hands out stable room URLs on request and never
+// joins the data path (the native endpoints carry traffic).
+//
+// Accounts come from KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD (N = 1, 2, …), or the single pair
+// KONTUR_EMAIL + KONTUR_PASSWORD. No space is configured: each account's spaces are read from the
+// "choose a space" entrance, and each gets one room.
 //
 // Control protocol: newline-delimited JSON on stdin/stdout (stdout is protocol only; all logs go to
-// stderr). Requests: {"cmd":"provision","space":"X","id":N} | {"cmd":"recycle","space":"X","id":N}
-// | {"cmd":"status","id":N} | {"cmd":"shutdown","id":N}. Replies carry the same id.
-//
-// The auth + "Start quick call" + URL-extraction flow is reused verbatim from the proven one-shot
-// (baseline-oneshot.cjs). The pieces marked VALIDATE-LIVE are new orchestration that must be checked
-// against real Kontur on the VPS: direct per-space navigation, and the reuse/replacement cycle.
+// stderr). Requests carry an id, echoed in the reply:
+//   {"cmd":"list"}                      -> {id, ok, rooms:[{account, space, url, dead}]}
+//   {"cmd":"provision","space":"X"}     -> {id, ok, room}      (cached room, or a fresh one)
+//   {"cmd":"recycle","space":"X"}       -> {id, ok}            (next provision replaces it)
+//   {"cmd":"status"}                    -> same as list
+//   {"cmd":"shutdown"}                  -> {id, ok}
+// Replies never carry Playwright messages or URLs with tokens — only error names.
 
 const { chromium } = require('playwright');
 const path = require('node:path');
@@ -33,11 +39,27 @@ function urlOf(page) {
     try { return new URL(page.url()); } catch { return null; }
 }
 const visible = (p, label) => p.getByText(label, { exact: true }).isVisible();
+const isSpaceHost = (host) => /\.ktalk\.ru$/.test(host) && 'https://' + host !== APP;
 
-async function waitFor(context, check, timeout = TIMEOUT) {
+// Accounts to drive, as { label, email, password }. KONTUR_ACC<N>_MAIL + a shared password, or the
+// single KONTUR_EMAIL/KONTUR_PASSWORD pair.
+function accounts() {
+    const list = [];
+    const shared = process.env.KONTUR_COMMON_PASSWORD;
+    for (const [key, email] of Object.entries(process.env)) {
+        const m = key.match(/^KONTUR_ACC(\d+)_MAIL$/);
+        if (m && email && shared) list.push({ label: 'account' + m[1], email, password: shared });
+    }
+    if (!list.length && process.env.KONTUR_EMAIL && process.env.KONTUR_PASSWORD)
+        list.push({ label: 'account1', email: process.env.KONTUR_EMAIL, password: process.env.KONTUR_PASSWORD });
+    list.sort((a, b) => a.label.localeCompare(b.label));
+    return list;
+}
+
+async function waitFor(scope, check, timeout = TIMEOUT) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
-        for (const p of context.pages()) {
+        for (const p of scope.pages()) {
             try {
                 const state = await check(p);
                 if (state) return { page: p, state };
@@ -51,113 +73,102 @@ async function waitFor(context, check, timeout = TIMEOUT) {
     throw new Error('Expected page not reached before timeout');
 }
 
-// Proven selector logic from the one-shot, parameterized by the target space.
-async function accountState(p, space) {
+// Which login/entrance state a page is in. Space-agnostic, since spaces are not known in advance.
+async function pageState(p) {
     const u = urlOf(p);
     if (!u) return false;
-    if (u.origin === APP && await visible(p, space)) return 'entrance';
-    if (u.origin === 'https://' + space && await visible(p, 'Start quick call')) return 'space';
+    if (u.origin === APP && await p.getByText('Choose a space', { exact: false }).count()) return 'chooser';
     if (u.origin === APP && await visible(p, 'Sign in')) return 'sign-in';
-    if (u.origin === AUTH && await p.locator('input[type="password"]:visible').isVisible())
-        return 'password-form';
+    if (u.origin === AUTH && await p.locator('input[type="password"]:visible').isVisible()) return 'password-form';
+    if (isSpaceHost(u.host) && await visible(p, 'Start quick call')) return 'space';
     return false;
 }
 
-// Authenticate the context once, landing on `space`. Reused from the proven one-shot.
-async function authenticate(context, space, email, password) {
+// Log one account's context in, on its own page, leaving it on the space chooser (or the single
+// space). Returns that page. Does not touch other pages — many may be open per context.
+async function login(context, email, password) {
     const p = await context.newPage();
-    for (const old of context.pages()) if (old !== p) await old.close();
     log('Opening Kontur Talk');
     await p.goto(APP, { waitUntil: 'domcontentloaded', timeout: TIMEOUT });
-    let result = await waitFor(context, pg => accountState(pg, space));
+    let result = await waitFor(context, pageState);
     if (result.state === 'sign-in') {
         log('Opening account sign-in');
         await result.page.getByText('Sign in', { exact: true }).click({ timeout: TIMEOUT });
         result = await waitFor(context, async pg => {
-            const s = await accountState(pg, space);
+            const s = await pageState(pg);
             return s && s !== 'sign-in' ? s : false;
         });
     }
     if (result.state === 'password-form') {
         log('Submitting account credentials');
-        const login = result.page;
-        await login.locator(
+        const form = result.page;
+        if (urlOf(form)?.origin !== AUTH) throw new Error('Unexpected login origin');
+        await form.locator(
             'input[type="email"]:visible, input[autocomplete="username"]:visible, input[type="text"]:visible'
-        ).fill(email, { timeout: TIMEOUT });
-        await login.locator('input[type="password"]:visible').fill(password, { timeout: TIMEOUT });
-        if (urlOf(login)?.origin !== AUTH) throw new Error('Unexpected login origin');
-        await login.getByRole('button', { name: 'Войти', exact: true }).click({ timeout: TIMEOUT });
+        ).first().fill(email, { timeout: TIMEOUT });
+        await form.locator('input[type="password"]:visible').fill(password, { timeout: TIMEOUT });
+        await form.getByRole('button', { name: 'Войти', exact: true }).click({ timeout: TIMEOUT });
         result = await waitFor(context, async pg => {
-            const s = await accountState(pg, space);
-            return s === 'entrance' || s === 'space' ? s : false;
+            const s = await pageState(pg);
+            return s === 'chooser' || s === 'space' ? s : false;
         });
         log('Account authentication confirmed');
     } else {
         log('Existing authenticated profile reused');
     }
-    if (result.state === 'entrance') {
-        log('Entering configured personal space');
-        const entrance = result.page.getByText('Enter', { exact: true });
-        if (await entrance.count() !== 1) throw new Error('Multiple space entries; stopping');
-        await entrance.click({ timeout: TIMEOUT });
-        result = await waitFor(context, async pg =>
-            (await accountState(pg, space)) === 'space' ? 'space' : false);
-    }
-    if (result.state !== 'space') throw new Error('Space not reached');
-    log('Space confirmed: ' + space);
     return result.page;
 }
 
-// Create one room in the space page and return its URL. Reused from the proven one-shot.
-async function createRoom(context, page, space) {
-    log('Creating a room in ' + space);
-    await page.getByText('Start quick call', { exact: true }).click({ timeout: TIMEOUT });
-    const result = await waitFor(context, async p => {
-        const u = urlOf(p);
-        if (u?.origin !== 'https://' + space || !/^\/[a-zA-Z0-9_-]{3,64}\/?$/.test(u.pathname))
-            return false;
-        return await visible(p, 'Join the conference') ? u.origin + u.pathname : false;
-    });
-    log('Room link ready');
-    return result.state;
+// Every space this account can enter, read from the chooser (or the one space it landed on).
+async function discoverSpaces(page) {
+    if (await pageState(page) === 'space') return [urlOf(page).host];
+    const hosts = await page.evaluate(() =>
+        (document.body.innerText.match(/[a-z0-9-]+\.ktalk\.ru/g) || []));
+    return [...new Set(hosts.filter(isSpaceHost))];
 }
 
-// Ensure a warm page sitting on `space`, so provisioning never waits on navigation.
-// VALIDATE-LIVE: direct navigation to a space URL relies on the context's shared auth cookie; if
-// Kontur bounces it through the app entrance, fall back to authenticate().
-async function spacePage(ctx, space) {
-    if (ctx.pages.has(space)) return ctx.pages.get(space);
-    const page = await ctx.context.newPage();
-    await page.goto('https://' + space, { waitUntil: 'domcontentloaded', timeout: TIMEOUT });
-    const { page: ready } = await waitFor(ctx.context, async p =>
-        p === page && (await accountState(p, space)) === 'space' ? 'space' : false)
-        .catch(async () => ({ page: await authenticate(ctx.context, space, ctx.email, ctx.password) }));
-    ctx.pages.set(space, ready);
-    return ready;
+// Create one room in `space` and return its URL. Opens a dedicated page and closes it after, so no
+// idle tab is left open and sibling spaces are untouched.
+async function createRoom(context, space) {
+    log('Creating a room in a space');
+    const page = await context.newPage();
+    try {
+        await page.goto('https://' + space, { waitUntil: 'domcontentloaded', timeout: TIMEOUT });
+        await waitFor(context, async p => p === page && (await pageState(p)) === 'space');
+        await page.getByText('Start quick call', { exact: true }).click({ timeout: TIMEOUT });
+        const { state } = await waitFor(context, async p => {
+            const u = urlOf(p);
+            if (u?.host !== space || !/^\/[a-zA-Z0-9_-]{3,64}\/?$/.test(u.pathname)) return false;
+            return await visible(p, 'Join the conference') ? u.origin + u.pathname : false;
+        });
+        log('Room link ready');
+        return state;
+    } finally {
+        await page.close().catch(() => {});
+    }
 }
 
 async function provision(ctx, space) {
     const decision = ctx.cache.decide(space);
     if (decision.action === 'reuse') return decision.url;
-    const page = await spacePage(ctx, space);
-    const url = await createRoom(ctx.context, page, space);
+    const context = ctx.spaces.get(space);
+    if (!context) throw new Error('Unknown space');
+    const url = await createRoom(context, space);
     ctx.cache.set(space, url);
     return url;
 }
 
 async function handle(ctx, msg) {
     switch (msg.cmd) {
-        case 'provision': {
-            const room = await provision(ctx, msg.space);
-            return { id: msg.id, ok: true, room };
-        }
-        case 'recycle': {
+        case 'provision':
+            return { id: msg.id, ok: true, room: await provision(ctx, msg.space) };
+        case 'recycle':
             // The server reported this room reliably dead: a replacement is made on next provision.
             ctx.cache.markDead(msg.space);
             return { id: msg.id, ok: true };
-        }
+        case 'list':
         case 'status':
-            return { id: msg.id, ok: true, rooms: ctx.cache.snapshot() };
+            return { id: msg.id, ok: true, rooms: ctx.cache.snapshot(ctx.account) };
         case 'shutdown':
             ctx.stop = true;
             return { id: msg.id, ok: true };
@@ -167,23 +178,36 @@ async function handle(ctx, msg) {
 }
 
 async function main() {
-    const email = process.env.KONTUR_EMAIL;
-    const password = process.env.KONTUR_PASSWORD;
-    const account = process.env.KONTUR_ACCOUNT || 'account1';
-    if (!email || !password) throw new Error('KONTUR_EMAIL and KONTUR_PASSWORD are required');
+    const list = accounts();
+    if (!list.length) throw new Error('No accounts: set KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD');
 
-    const context = await chromium.launchPersistentContext(
-        path.join(PROFILE_ROOT, account),
-        { headless: true, viewport: { width: 1920, height: 1080 } }
-    );
-    const ctx = { context, email, password, cache: new RoomCache(), pages: new Map(), stop: false };
-
-    // Warm the context now so the first provision is instant (login happens here, not on demand).
-    if (process.env.KONTUR_WARM_SPACE) {
-        const warm = await authenticate(context, process.env.KONTUR_WARM_SPACE, email, password);
-        ctx.pages.set(process.env.KONTUR_WARM_SPACE, warm);
+    const cache = new RoomCache();
+    const spaces = new Map();  // space host -> the context that can provision it
+    const account = new Map(); // space host -> account label
+    const contexts = [];
+    for (const acc of list) {
+        const context = await chromium.launchPersistentContext(
+            path.join(PROFILE_ROOT, acc.label),
+            { headless: true, viewport: { width: 1920, height: 1080 } }
+        );
+        contexts.push(context);
+        const entrance = await login(context, acc.email, acc.password);
+        const found = await discoverSpaces(entrance);
+        await entrance.close().catch(() => {});
+        log(acc.label + ': ' + found.length + ' spaces');
+        for (const space of found) {
+            spaces.set(space, context);
+            account.set(space, acc.label);
+            try {
+                cache.set(space, await createRoom(context, space));
+            } catch (e) {
+                log(acc.label + ': a space failed to provision (' + e.name + ')');
+            }
+        }
     }
-    log('Worker ready');
+    if (!spaces.size) throw new Error('No spaces discovered');
+    const ctx = { cache, spaces, account, stop: false };
+    log('Worker ready: ' + cache.snapshot(account).length + ' rooms');
     reply({ ready: true });
 
     const rl = require('node:readline').createInterface({ input: process.stdin });
@@ -201,7 +225,7 @@ async function main() {
         }
     } finally {
         rl.close();
-        await context.close();
+        for (const context of contexts) await context.close().catch(() => {});
         log('Chromium closed');
     }
 }
@@ -209,7 +233,7 @@ async function main() {
 main().catch(error => {
     log('FATAL (' + error.name + ')');
     if (error.name === 'Error' &&
-        /^(KONTUR_|Expected page|Multiple space|Space not reached|Unexpected login)/.test(error.message))
+        /^(No accounts|No spaces|Unknown space|Expected page|Unexpected login)/.test(error.message))
         log(error.message);
     process.exitCode = 1;
 });
