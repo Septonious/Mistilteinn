@@ -1,0 +1,13 @@
+[package]
+name = "mistilteinn-relay"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mistilteinn-mux = { path = "../mux" }
+mistilteinn-transport = { path = "../transport" }
+tokio = { version = "1", features = ["rt", "macros", "sync", "net", "io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

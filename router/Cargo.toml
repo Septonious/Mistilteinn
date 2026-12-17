@@ -1,0 +1,11 @@
+[package]
+name = "mistilteinn-router"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mistilteinn-transport = { path = "../transport" }
+
+[lints.rust]
+unsafe_code = "forbid"

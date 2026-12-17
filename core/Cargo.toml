@@ -1,0 +1,17 @@
+[package]
+name = "mistilteinn-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chacha20 = "0.9"
+poly1305 = "0.8"
+hkdf = "0.12"
+sha2 = "0.10"
+subtle = "2"
+getrandom = "0.2"
+snow = "0.9"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,12 @@
+# Rust build output
+/target
+**/target
+
+# Node
+node_modules/
+
+# Kontur worker browser profiles (hold auth state — never commit)
+worker/profiles/
+
+# Logs / scratch
+*.log

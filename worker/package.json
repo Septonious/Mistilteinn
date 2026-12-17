@@ -1,0 +1,14 @@
+{
+  "name": "mistilteinn-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kontur Chromium provisioning worker (spec §10): hands the Mistilteinn server stable room URLs.",
+  "main": "worker.cjs",
+  "scripts": {
+    "test": "node --test",
+    "worker": "node worker.cjs"
+  },
+  "dependencies": {
+    "playwright": "^1.40"
+  }
+}
