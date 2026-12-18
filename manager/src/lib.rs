@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use mistilteinn_mux::Session;
 use mistilteinn_router::{select, CarrierDesc, CarrierId, Conditions};
 use mistilteinn_transport::{Error, Link, Result};
 
@@ -45,8 +46,21 @@ impl Manager {
     /// tries them in order until one connects. Returns the connected carrier's id and its Link, or
     /// [`Error::Closed`] if none is viable or none connects.
     pub async fn establish(&self, conds: Conditions) -> Result<(CarrierId, Box<dyn Link>)> {
+        self.establish_excluding(conds, &[]).await
+    }
+
+    /// Like [`establish`](Self::establish) but skips the carriers in `avoid` — e.g. the one that just
+    /// failed, so failover does not re-pick it before its health refreshes to `Dead`.
+    pub async fn establish_excluding(
+        &self,
+        conds: Conditions,
+        avoid: &[CarrierId],
+    ) -> Result<(CarrierId, Box<dyn Link>)> {
         let descs: Vec<CarrierDesc> = self.carriers.iter().map(|c| c.desc()).collect();
         for id in select(conds, &descs) {
+            if avoid.contains(&id) {
+                continue;
+            }
             let Some(carrier) = self.carriers.iter().find(|c| c.desc().id == id) else {
                 continue;
             };
@@ -56,6 +70,22 @@ impl Manager {
             // This carrier would not connect: fall through to the next in preference order.
         }
         Err(Error::Closed)
+    }
+
+    /// Fails `session` over to the next-best carrier, avoiding `from` (the one that degraded or died):
+    /// establishes a fresh Link and migrates the live session onto it (§6.4), so the SID and open
+    /// streams survive the carrier swap. Returns the new carrier's id, or [`Error::Closed`] if none
+    /// connects. Both endpoints run this — coordinated by the control plane (§17) so they converge on
+    /// the same carrier — then each migrates its own end onto the two ends of that new Link.
+    pub async fn failover(
+        &self,
+        session: &Session,
+        conds: Conditions,
+        from: CarrierId,
+    ) -> Result<CarrierId> {
+        let (id, link) = self.establish_excluding(conds, &[from]).await?;
+        session.migrate(link).await?;
+        Ok(id)
     }
 }
 
@@ -148,5 +178,75 @@ mod tests {
             mock(2, CarrierScope::Domestic, 1, false),
         ]);
         assert!(m.establish(conds(NetworkState::Healthy)).await.is_err());
+    }
+
+    // A carrier that hands out one pre-made Link end exactly once (its paired peer is the other end).
+    struct OneShot {
+        desc: CarrierDesc,
+        end: std::sync::Mutex<Option<Box<dyn Link>>>,
+    }
+
+    #[async_trait]
+    impl Carrier for OneShot {
+        fn desc(&self) -> CarrierDesc {
+            self.desc
+        }
+        async fn connect(&self) -> Result<Box<dyn Link>> {
+            self.end.lock().unwrap().take().ok_or(Error::Closed)
+        }
+    }
+
+    // Two carriers sharing one logical id, each serving one end of a fresh connected Link pair — so a
+    // client manager and a server manager that both fail over to this id land on the same link.
+    fn paired(id: u32, tier: u8) -> (Arc<dyn Carrier>, Arc<dyn Carrier>) {
+        let (a, b) = loopback::pair();
+        let one = |end| {
+            Arc::new(OneShot {
+                desc: desc(id, CarrierScope::Domestic, tier),
+                end: std::sync::Mutex::new(Some(end)),
+            }) as Arc<dyn Carrier>
+        };
+        (one(a), one(b))
+    }
+
+    // End-to-end failover: a live session over carrier 1 fails over to carrier 2 and its open stream
+    // survives the swap (SID preserved via Session::migrate).
+    #[tokio::test]
+    async fn failover_migrates_session_to_next_carrier() {
+        use mistilteinn_mux::{Role, Session};
+
+        let (pa, pb) = loopback::pair(); // the initial (carrier-1) link
+        let root = [5u8; 32];
+        let client_session = Session::new(pa, root, Role::Client);
+        let server_session = Session::new(pb, root, Role::Server);
+
+        let cs = client_session.open_stream().await.unwrap();
+        cs.send(b"before").await.unwrap();
+        let mut ss = server_session.accept_stream().await.unwrap();
+        assert_eq!(ss.recv().await.unwrap(), b"before");
+
+        // Carrier 1 is the failing primary (won't reconnect); carrier 2 is the healthy secondary.
+        let (c2_client, c2_server) = paired(2, 1);
+        let client_mgr = Manager::new(vec![mock(1, CarrierScope::Domestic, 0, false), c2_client]);
+        let server_mgr = Manager::new(vec![mock(1, CarrierScope::Domestic, 0, false), c2_server]);
+
+        let h = conds(NetworkState::Healthy);
+        let new_c = client_mgr
+            .failover(&client_session, h, CarrierId(1))
+            .await
+            .unwrap();
+        let new_s = server_mgr
+            .failover(&server_session, h, CarrierId(1))
+            .await
+            .unwrap();
+        assert_eq!(new_c, CarrierId(2));
+        assert_eq!(new_s, CarrierId(2));
+
+        // The same stream keeps working over the new carrier.
+        cs.send(b"after").await.unwrap();
+        assert_eq!(ss.recv().await.unwrap(), b"after");
+        ss.send(b"reply").await.unwrap();
+        let mut cs = cs;
+        assert_eq!(cs.recv().await.unwrap(), b"reply");
     }
 }
