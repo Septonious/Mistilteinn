@@ -7,10 +7,12 @@
 //! monitor flags an unstable or rapidly dying link, a fresh [`assess`] gives a quick, independent
 //! read to decide whether to switch carriers (e.g. abandon a failing SFU for MultiDNS).
 //!
-//! The probes reduce to three anchors: a foreign TCP endpoint (e.g. `google.com:443`), a domestic
-//! one (e.g. `dzen.ru:443`), and a DNS lookup sent to each **preconfigured resolver** (the MultiDNS
-//! resolvers, not the system resolver — their reachability is exactly what MultiDNS depends on).
-//! [`classify`] maps the outcomes to a [`NetworkState`]:
+//! The probes reduce to three anchors: a **foreign** set (any of `google.com` / `yahoo.com` /
+//! `microsoft.com`), a **domestic** set (any of `dzen.ru` / `vk.ru` / `mail.ru`) — each a **TLS
+//! handshake** (not a bare TCP connect, so SNI-level whitelisting is seen, [`TlsProbe`]) with any one
+//! host answering marking its anchor up — and a DNS lookup sent to each **preconfigured resolver**
+//! (the MultiDNS resolvers, not the system resolver). [`classify`] maps the outcomes to a
+//! [`NetworkState`]:
 //!
 //! - foreign answers → [`Healthy`](NetworkState::Healthy): open network, all transports available.
 //! - foreign blocked, domestic answers → [`Filtered`](NetworkState::Filtered): a whitelist regime;
@@ -48,10 +50,14 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::net::{TcpStream, UdpSocket};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 /// Outcome of one probe within its deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +167,63 @@ impl Probe for TcpProbe {
         TcpStream::connect((self.host.as_str(), self.port)).await?;
         Ok(())
     }
+}
+
+/// A TLS-handshake reachability probe: opens TCP, sends a real TLS ClientHello carrying `host` as
+/// SNI, and treats the peer as reachable **iff the full handshake completes and the certificate
+/// verifies** against the webpki roots. This sees **SNI/TLS-level whitelisting** — the common Russian
+/// mechanism — which a bare TCP connect ([`TcpProbe`]) cannot: a DPI that resets or drops the
+/// ClientHello, replies with a TLS alert, or injects a bogus certificate all read as **not up**.
+pub struct TlsProbe {
+    host: String,
+    port: u16,
+    label: String,
+}
+
+impl TlsProbe {
+    pub fn new(host: impl Into<String>, port: u16) -> TlsProbe {
+        let host = host.into();
+        let label = format!("tls:{host}:{port}");
+        TlsProbe { host, port, label }
+    }
+}
+
+#[async_trait]
+impl Probe for TlsProbe {
+    fn label(&self) -> &str {
+        &self.label
+    }
+    async fn probe(&self) -> io::Result<()> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let name = ServerName::try_from(self.host.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI host"))?;
+        // A completed, verified handshake is the signal; the stream is dropped immediately after.
+        tls_connector().connect(name, tcp).await?;
+        Ok(())
+    }
+}
+
+/// A shared TLS client (webpki roots, ring provider). Built once — rebuilding per probe would reparse
+/// ~150 root certs each time. The explicit provider avoids relying on a process-wide default.
+// The ring provider has no post-quantum key exchange (hence the deprecation), which is irrelevant to
+// a reachability probe: the handshake only has to complete and verify, and the session is dropped.
+#[allow(deprecated)]
+fn tls_connector() -> TlsConnector {
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = ClientConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the safe default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            TlsConnector::from(Arc::new(config))
+        })
+        .clone()
 }
 
 /// A DNS A-query probe against one specific resolver. "Answered" means a well-formed DNS response
@@ -279,11 +342,13 @@ impl Target {
     }
 }
 
-/// What to probe at startup. `resolvers` must be filled from the MultiDNS resolver configuration.
+/// What to probe at startup. Each anchor is a **set** of hosts: any one answering marks the anchor
+/// up (so one dead host never downgrades the regime). `resolvers` must be filled from the MultiDNS
+/// resolver configuration.
 #[derive(Clone, Debug)]
 pub struct ProbeConfig {
-    pub foreign: Target,
-    pub domestic: Target,
+    pub foreign: Vec<Target>,
+    pub domestic: Vec<Target>,
     pub resolvers: Vec<SocketAddr>,
     pub dns_query_name: String,
     pub deadline: Duration,
@@ -292,12 +357,38 @@ pub struct ProbeConfig {
 impl Default for ProbeConfig {
     fn default() -> Self {
         ProbeConfig {
-            foreign: Target::new("google.com", 443),
-            domestic: Target::new("dzen.ru", 443),
+            foreign: vec![
+                Target::new("google.com", 443),
+                Target::new("yahoo.com", 443),
+                Target::new("microsoft.com", 443),
+            ],
+            domestic: vec![
+                Target::new("dzen.ru", 443),
+                Target::new("vk.ru", 443),
+                Target::new("mail.ru", 443),
+            ],
             resolvers: Vec::new(),
             dns_query_name: "dzen.ru".to_string(),
             deadline: Duration::from_millis(500),
         }
+    }
+}
+
+/// Best outcome across a set of probes: `Answered` if any answered, else `TimedOut` if any timed out,
+/// else `Failed`. Used to reduce an anchor's host set to one [`Reachability`].
+fn aggregate(results: impl IntoIterator<Item = Reachability>) -> Reachability {
+    let mut any_timeout = false;
+    for r in results {
+        match r {
+            Reachability::Answered => return Reachability::Answered,
+            Reachability::TimedOut => any_timeout = true,
+            Reachability::Failed => {}
+        }
+    }
+    if any_timeout {
+        Reachability::TimedOut
+    } else {
+        Reachability::Failed
     }
 }
 
@@ -339,14 +430,8 @@ impl Report {
 /// startup, and again on demand when monitoring flags an unstable or dying carrier to decide a switch.
 pub async fn assess(cfg: ProbeConfig) -> Report {
     let dl = cfg.deadline;
-    let foreign = tokio::spawn(run_with_deadline(
-        TcpProbe::new(cfg.foreign.host, cfg.foreign.port),
-        dl,
-    ));
-    let domestic = tokio::spawn(run_with_deadline(
-        TcpProbe::new(cfg.domestic.host, cfg.domestic.port),
-        dl,
-    ));
+    let foreign_h = spawn_tls_set(cfg.foreign, dl);
+    let domestic_h = spawn_tls_set(cfg.domestic, dl);
     let resolver_handles: Vec<(SocketAddr, _)> = cfg
         .resolvers
         .iter()
@@ -361,8 +446,17 @@ pub async fn assess(cfg: ProbeConfig) -> Report {
         })
         .collect();
 
-    let foreign = foreign.await.unwrap_or(Reachability::Failed);
-    let domestic = domestic.await.unwrap_or(Reachability::Failed);
+    let mut foreign_rs = Vec::new();
+    for h in foreign_h {
+        foreign_rs.push(h.await.unwrap_or(Reachability::Failed));
+    }
+    let mut domestic_rs = Vec::new();
+    for h in domestic_h {
+        domestic_rs.push(h.await.unwrap_or(Reachability::Failed));
+    }
+    let foreign = aggregate(foreign_rs); // any host up ⇒ the anchor is up
+    let domestic = aggregate(domestic_rs);
+
     let mut resolvers = Vec::with_capacity(resolver_handles.len());
     for (addr, h) in resolver_handles {
         resolvers.push((addr, h.await.unwrap_or(Reachability::Failed)));
@@ -384,6 +478,13 @@ pub async fn assess(cfg: ProbeConfig) -> Report {
         resolvers,
         state,
     }
+}
+
+fn spawn_tls_set(targets: Vec<Target>, dl: Duration) -> Vec<tokio::task::JoinHandle<Reachability>> {
+    targets
+        .into_iter()
+        .map(|t| tokio::spawn(run_with_deadline(TlsProbe::new(t.host, t.port), dl)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -416,6 +517,15 @@ mod tests {
         // nothing ⇒ Offline.
         assert_eq!(classify(anchors(T, T, T)), Offline);
         assert_eq!(classify(anchors(X, X, X)), Offline);
+    }
+
+    #[test]
+    fn aggregate_any_up() {
+        use Reachability::{Answered as A, Failed as X, TimedOut as T};
+        assert_eq!(aggregate([X, A, T]), A); // any answered wins
+        assert_eq!(aggregate([X, T, X]), T); // no answer but a timeout
+        assert_eq!(aggregate([X, X]), X); // all failed
+        assert_eq!(aggregate(std::iter::empty::<Reachability>()), X); // empty ⇒ Failed
     }
 
     #[test]
@@ -536,31 +646,33 @@ mod tests {
         );
     }
 
-    // End-to-end whitelist scenario on loopback: foreign refuses, domestic answers, a resolver
-    // answers ⇒ Filtered.
+    // End-to-end on loopback: both TLS anchors refuse (dead ports) and a resolver answers ⇒ DnsOnly.
+    // (The Healthy/Filtered paths need a real TLS server and are exercised live on the VPS; here we
+    // prove the anchor aggregation + DNS fallback + udp_egress_ok wiring end to end.)
     #[tokio::test]
-    async fn assess_classifies_whitelist() {
-        let domestic = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let domestic_addr = domestic.local_addr().unwrap();
+    async fn assess_dns_only_on_loopback() {
         let resolver = dns_responder().await;
 
-        // A refused foreign port: bind then drop.
-        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
+        // Two refused ports (bind then drop); a TLS handshake to them fails fast.
+        let d1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let p1 = d1.local_addr().unwrap().port();
+        drop(d1);
+        let d2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let p2 = d2.local_addr().unwrap().port();
+        drop(d2);
 
         let cfg = ProbeConfig {
-            foreign: Target::new("127.0.0.1", dead_port),
-            domestic: Target::new("127.0.0.1", domestic_addr.port()),
+            foreign: vec![Target::new("127.0.0.1", p1)],
+            domestic: vec![Target::new("127.0.0.1", p2)],
             resolvers: vec![resolver],
             dns_query_name: "dzen.ru".to_string(),
             deadline: Duration::from_secs(1),
         };
         let r = assess(cfg).await;
         assert_eq!(r.foreign, Reachability::Failed);
-        assert_eq!(r.domestic, Reachability::Answered);
+        assert_eq!(r.domestic, Reachability::Failed);
         assert_eq!(r.dns(), Reachability::Answered);
         assert!(r.udp_egress_ok()); // the resolver answered over UDP
-        assert_eq!(r.state, NetworkState::Filtered);
+        assert_eq!(r.state, NetworkState::DnsOnly);
     }
 }
