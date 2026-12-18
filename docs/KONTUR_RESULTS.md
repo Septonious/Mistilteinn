@@ -156,8 +156,38 @@ At 5% bidirectional loss throughput is **within noise of the lossless path**, re
 the loss rate and stays far under the DataChannel's ~5.5 Mbit/s, zero duplicates, byte-exact. Higher
 loss and added RTT jitter not yet swept — that is the next probe for the real ceiling.
 
-DataChannel mode stays the default (`DataMode::DataChannel`); VP8 is opt-in via
-`KonturConfig.mode = DataMode::Vp8` (live test: `KONTUR_MODE=vp8`).
+## Full workflow: a fleet of rooms across both accounts
+
+The real use case, end to end: the worker logs both Kontur accounts in, discovers each account's
+spaces, and `worker/fleet.cjs` hands out 5 stable rooms per account (10 total, same deterministic
+free-form shorts, spread across each account's spaces). `worker/fleet-measure.sh` then drives a
+native tunnel (two anonymous endpoints) over every room and measures bandwidth + RTT, either
+sequentially (clean per-room numbers) or concurrently (all 10 at once — the real multi-tunnel load).
+16 MiB each way, **1% injected loss per direction**, both accounts logged in fine (account2 from a
+fresh headless login).
+
+VP8, 1% loss, 10 rooms:
+
+| schedule | per room (up / down) | median RTT | tail (max) RTT | result |
+|---|---|---|---|---|
+| sequential | 16.8–17.1 / 17.2–17.8 Mbit/s | 43–45 ms | mostly <51 ms, a few ~240–262 ms | 10/10 exact |
+| concurrent | 16.3–17.3 / 17.0–17.6 Mbit/s | 42–68 ms | a few ~200–290 ms | 10/10 exact |
+
+Concurrent barely dips below sequential: **~170 Mbit/s aggregate across 10 rooms at once**, no
+collapse, every transfer byte-exact.
+
+DataChannel baseline, same fleet (sequential; SCTP is reliable, so loss is absorbed in-stream):
+
+| schedule | per room (up / down) | median RTT | tail (max) RTT | result |
+|---|---|---|---|---|
+| sequential | 5.8–5.9 / 5.8–5.9 Mbit/s | 46–95 ms | tight to median | 10/10 exact |
+
+**VP8 is now the Kontur default** (`from_url` sets `DataMode::Vp8`). Under 1% loss its median RTT
+(43–45 ms) is as steady as — and often better than — the DataChannel's (46–95 ms), at ~3× the
+bandwidth. The one cost is an occasional ~250 ms tail spike when a packet near a probe needs a repair
+round trip; the typical path is unaffected and the spike is bounded (a repair RTT, not seconds),
+which a tunnelled TCP tolerates. DataChannel stays available via `KONTUR_MODE=datachannel` (test) or
+`KonturConfig.mode = DataMode::DataChannel`.
 
 ## Camouflage and reused rooms
 

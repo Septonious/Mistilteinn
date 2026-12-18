@@ -135,8 +135,11 @@ async function discoverSpaces(page) {
 // free-form path — `GET /api/rooms/{short}` resolves any name anonymously, and the 40-minute cap
 // ends a meeting, not the room — so no UI creation is needed; the worker only logs in to discover
 // the spaces. The hash keeps the name from being trivially guessable by a passer-by on the space.
-function roomUrl(space) {
-    const short = 'mt1' + crypto.createHash('sha256').update(space).digest('hex').slice(0, 12);
+function roomUrl(space, i = 0) {
+    // i === 0 keeps the historic single-room short; i > 0 derives further stable rooms in the same
+    // space (same free-form-path trick), for driving several tunnels per account.
+    const tag = i ? space + '#' + i : space;
+    const short = 'mt1' + crypto.createHash('sha256').update(tag).digest('hex').slice(0, 12);
     return 'https://' + space + '/' + short;
 }
 
@@ -217,10 +220,15 @@ async function main() {
     }
 }
 
-main().catch(error => {
-    log('FATAL (' + error.name + ')');
-    if (error.name === 'Error' &&
-        /^(No accounts|No spaces|Unknown space|Expected page|Unexpected login)/.test(error.message))
-        log(error.message);
-    process.exitCode = 1;
-});
+// Reused by fleet.cjs (the multi-room provisioning one-shot); only the daemon runs main().
+module.exports = { accounts, login, discoverSpaces, roomUrl, PROFILE_ROOT, log };
+
+if (require.main === module) {
+    main().catch(error => {
+        log('FATAL (' + error.name + ')');
+        if (error.name === 'Error' &&
+            /^(No accounts|No spaces|Unknown space|Expected page|Unexpected login)/.test(error.message))
+            log(error.message);
+        process.exitCode = 1;
+    });
+}

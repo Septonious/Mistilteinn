@@ -67,7 +67,9 @@ impl KonturConfig {
             xmpp_domain: "meet.jitsi".to_string(),
             muc: "muc.meet.jitsi".to_string(),
             wait,
-            mode: DataMode::default(),
+            // VP8 is the Kontur default: ~3x the DataChannel's bandwidth per room, and under 1%
+            // loss its median RTT stays as steady as the DataChannel's (see docs/KONTUR_RESULTS.md).
+            mode: DataMode::Vp8,
         })
     }
 }
