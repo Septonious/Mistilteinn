@@ -58,23 +58,25 @@ const WINDOW_DEFAULT: u64 = 1024 * 1024;
 /// The receiver acks at least this often so the sender's window rarely closes.
 const ACK_EVERY: u64 = 48 * 1024;
 const ACK_IDLE: Duration = Duration::from_millis(200);
-/// How often the receiver looks for gaps to re-request over the DataChannel.
-const NEED_RETRY: Duration = Duration::from_millis(80);
+/// How often the receiver looks for gaps to re-request over the DataChannel. Short, so a gap the
+/// tail-mirror did not cover (a mid-burst loss) is repaired in well under a probe interval.
+const NEED_RETRY: Duration = Duration::from_millis(40);
 /// A requested gap is not re-requested until this long passes: comfortably above the real RTT, so a
 /// repair already in flight is not asked for again. Without this the whole missing set is re-sent
 /// every `NEED_RETRY`, flooding the repair leg and starving flow-control acks — throughput collapses
 /// at a few percent loss.
-const REQUEST_BACKOFF: Duration = Duration::from_millis(250);
+const REQUEST_BACKOFF: Duration = Duration::from_millis(150);
 /// Most gaps asked for in one retry, to bound the sender's resend burst on the DataChannel.
 const MAX_NEEDS: usize = 200;
-/// When idle, a keyframe this often keeps the bridge forwarding our track.
-const KEEPALIVE: Duration = Duration::from_millis(100);
-/// Target send rate; pacing holds the video just under it so loss and RTT stay flat, and it bounds
-/// the retransmit volume on a lossy path: at this rate the repair leg (DataChannel, ~5.5 Mbit/s)
-/// does not saturate until loss exceeds ~25%. A clean 2–4x over the DataChannel on a good path;
-/// measured ceiling is higher (the bridge's BWE opens under the all-keyframe stream). Not peak rate.
-/// Raise/lower with `KONTUR_VP8_BPS` once a path's loss is measured.
-const TARGET_BPS: u64 = 20_000_000;
+/// When idle, a keyframe this often keeps the bridge forwarding our track; it also carries the
+/// high-water mark, the backstop for a lost tail the mirror did not cover.
+const KEEPALIVE: Duration = Duration::from_millis(50);
+/// Target send rate. Deliberately modest: a tunnel is not a bulk uplink, and holding the rate down
+/// keeps queues — and so tail latency — short. At ~10–11 Mbit/s of goodput per room, ten Kontur
+/// rooms clear the ~100 Mbit/s aggregate target with latency headroom to spare. Pacing also bounds
+/// retransmit volume so the repair leg (~5.5 Mbit/s) never saturates. Raise with `KONTUR_VP8_BPS`
+/// only when a path can take it; latency stability is the priority.
+const TARGET_BPS: u64 = 12_000_000;
 
 /// `0x10` VP8 payload descriptor (S=1, no extensions) + a 16x16 keyframe header (frame tag, the
 /// `9d 01 2a` start code, 16x16 dimensions). Every data packet starts with this so the bridge reads
@@ -391,6 +393,7 @@ async fn sender(
     let mut pending: Vec<u8> = Vec::new();
     let mut keepalive = interval(KEEPALIVE);
     let mut pace = Instant::now();
+    let mut last_mirrored = u64::MAX; // last tail mirrored onto the DataChannel (none yet)
     let mut repaired_bytes = 0u64; // retransmit volume, for the loss log
     let mut sent_bytes = 0u64;
     let started = Instant::now();
@@ -440,6 +443,17 @@ async fn sender(
 
         if pending.len() < CHUNK {
             let got = if pending.is_empty() {
+                // About to go idle: the last packet sent is a burst tail with nothing behind it to
+                // reveal its loss. Mirror it on the reliable DataChannel (once per tail) so a
+                // latency-sensitive message still arrives in ~1 RTT if its lone video copy dropped,
+                // with no gap-detection wait. The receiver dedups against the video copy.
+                if let Some((&last, data)) = cache.iter().next_back() {
+                    if last != last_mirrored {
+                        last_mirrored = last;
+                        let m = json!({"t": "vrx", "q": last, "d": B64.encode(data)});
+                        let _ = dc.send_text(&envelope(&peer, m)).await;
+                    }
+                }
                 tokio::select! {
                     m = out_rx.recv() => m,
                     c = ctrl_rx.recv() => {

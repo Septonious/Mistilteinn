@@ -105,8 +105,8 @@ delivery) lives in a pure, unit-tested reassembler.
 - **Repair.** Receiver cumulatively acks delivered bytes (flow control) and lists gaps over the
   DataChannel; the sender resends those slices over the DataChannel (ordered, lossless).
 - **Pacing.** Token-paced to a target rate, **hard-capped at 100 Mbit/s** (`MAX_BPS`), so on a lossy
-  path `loss% × rate` stays under the repair leg's ~5.5 Mbit/s. Default 20 Mbit/s, 1 MiB window.
-  Tunable for probing with `KONTUR_VP8_BPS` / `KONTUR_VP8_WINDOW` (window in KiB).
+  path `loss% × rate` stays under the repair leg's ~5.5 Mbit/s. Default 12 Mbit/s (latency-first; see
+  the retune below), 1 MiB window. Tunable with `KONTUR_VP8_BPS` / `KONTUR_VP8_WINDOW` (window in KiB).
 
 Measured live, two anonymous endpoints, one room, through the relay (datacenter path, <1% loss),
 64 MiB each way to reach steady state:
@@ -166,15 +166,36 @@ sequentially (clean per-room numbers) or concurrently (all 10 at once — the re
 16 MiB each way, **1% injected loss per direction**, both accounts logged in fine (account2 from a
 fresh headless login).
 
-VP8, 1% loss, 10 rooms:
+VP8, 1% loss, 10 rooms (after the latency retune below):
 
 | schedule | per room (up / down) | median RTT | tail (max) RTT | result |
 |---|---|---|---|---|
-| sequential | 16.8–17.1 / 17.2–17.8 Mbit/s | 43–45 ms | mostly <51 ms, a few ~240–262 ms | 10/10 exact |
-| concurrent | 16.3–17.3 / 17.0–17.6 Mbit/s | 42–68 ms | a few ~200–290 ms | 10/10 exact |
+| sequential | 10.8–11.0 / 10.9–11.3 Mbit/s | 45–91 ms | median + 1–3 ms | 10/10 exact |
+| concurrent | 10.8–11.0 / 11.1–11.3 Mbit/s | 43–70 ms | median + 1–2 ms | 10/10 exact |
 
-Concurrent barely dips below sequential: **~170 Mbit/s aggregate across 10 rooms at once**, no
-collapse, every transfer byte-exact.
+**~110 Mbit/s aggregate** across 10 rooms, concurrent as steady as sequential, every transfer
+byte-exact. The per-room median varies with the path/bridge instance (45 vs 70 vs 91 ms); the point
+is the **tail is flat** — max within a couple of ms of median, no spikes.
+
+### Latency retune: stabilising p95 / tail
+
+The first pass ran hotter — ~17 Mbit/s per room (~170 Mbit/s aggregate) but with tail spikes to
+~250–290 ms under 1% loss. The spikes were a *tail-loss* artifact: the probe phase sends one small
+message then waits, so each probe is a burst tail with nothing behind it to reveal its loss; the
+receiver only noticed via the high-water / need-retry timers (~100 + 80 ms) plus a repair round trip.
+Three changes, trading peak throughput for a flat tail (the stated priority):
+
+- **Tail mirror.** When the sender goes idle it mirrors the last packet onto the *reliable*
+  DataChannel (once per tail). A latency-sensitive message — always the tail of a burst — then
+  arrives in ~1 RTT even if its lone video copy was lost, with no detection wait. This alone removes
+  the spikes: tail RTT drops from ~250 ms to median + 1–3 ms.
+- **Lower default rate**, 20 → 12 Mbit/s target (~11 Mbit/s goodput/room). Ten rooms still clear
+  ~110 Mbit/s aggregate, with shorter queues and so steadier latency.
+- **Tighter repair timers** (need-retry 80 → 40 ms, keepalive/high-water 100 → 50 ms, backoff
+  250 → 150 ms) so the gaps the mirror does not cover are repaired well inside a probe interval.
+
+`KONTUR_VP8_BPS` still raises the rate per room when a path can take it, but latency stability is the
+default.
 
 DataChannel baseline, same fleet (sequential; SCTP is reliable, so loss is absorbed in-stream):
 
@@ -182,11 +203,10 @@ DataChannel baseline, same fleet (sequential; SCTP is reliable, so loss is absor
 |---|---|---|---|---|
 | sequential | 5.8–5.9 / 5.8–5.9 Mbit/s | 46–95 ms | tight to median | 10/10 exact |
 
-**VP8 is now the Kontur default** (`from_url` sets `DataMode::Vp8`). Under 1% loss its median RTT
-(43–45 ms) is as steady as — and often better than — the DataChannel's (46–95 ms), at ~3× the
-bandwidth. The one cost is an occasional ~250 ms tail spike when a packet near a probe needs a repair
-round trip; the typical path is unaffected and the spike is bounded (a repair RTT, not seconds),
-which a tunnelled TCP tolerates. DataChannel stays available via `KONTUR_MODE=datachannel` (test) or
+**VP8 is now the Kontur default** (`from_url` sets `DataMode::Vp8`). Under 1% loss its RTT is both
+low and flat — median 43–91 ms by path, tail within a couple of ms of median — matching the reliable
+DataChannel's stability (46–95 ms, tail tight) while carrying ~2× the bandwidth per room and ~110
+Mbit/s across ten rooms. DataChannel stays available via `KONTUR_MODE=datachannel` (test) or
 `KonturConfig.mode = DataMode::DataChannel`.
 
 ## Camouflage and reused rooms
