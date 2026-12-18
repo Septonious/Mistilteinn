@@ -18,10 +18,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
+mod common;
+
 /// Builds a config for one deployment layout from host, room and wait.
 type Layout = fn(&str, &str, Duration) -> JitsiConfig;
 
-const BULK: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(40);
 
 async fn establish(config: JitsiConfig) -> Box<dyn Link> {
@@ -50,61 +51,7 @@ async fn tcp_round_trips(config: JitsiConfig) {
     let start = Instant::now();
     let (client, server) = tokio::join!(establish(config.clone()), establish(config));
     println!("both joined in {:?}", start.elapsed());
-
-    let (ck, sk) = (generate_keypair(), generate_keypair());
-    let (client, server) = tokio::join!(
-        Session::connect(client, &ck.private, &sk.public, b""),
-        Session::accept(server, &sk.private, b""),
-    );
-    tokio::spawn(serve(server.unwrap().0));
-
-    // Destination: "ping" is answered "pong"; then it counts BULK bytes up and sends BULK down.
-    let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = dest.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
-        let (mut c, _) = dest.accept().await.unwrap();
-        let mut b = [0u8; 4];
-        for _ in 0..20 {
-            c.read_exact(&mut b).await.unwrap();
-            c.write_all(b"pong").await.unwrap();
-        }
-        let mut up = vec![0u8; BULK];
-        c.read_exact(&mut up).await.unwrap();
-        assert!(up.iter().enumerate().all(|(i, b)| *b == i as u8));
-        c.write_all(b"done").await.unwrap();
-        c.write_all(&up).await.unwrap();
-        let _ = c.read(&mut b).await; // hold open until the client is finished
-    });
-    let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = local.local_addr().unwrap();
-    tokio::spawn(forward(Arc::new(client.unwrap().0), local, target));
-
-    let mut conn = TcpStream::connect(addr).await.unwrap();
-    let mut b = [0u8; 4];
-    let mut rtts = Vec::new();
-    for _ in 0..20 {
-        let t = Instant::now();
-        conn.write_all(b"ping").await.unwrap();
-        conn.read_exact(&mut b).await.unwrap();
-        assert_eq!(&b, b"pong");
-        rtts.push(t.elapsed());
-    }
-    rtts.sort();
-    println!("tcp round trip: median {:?}, max {:?}", rtts[10], rtts[19]);
-
-    let mbps = |t: Instant| BULK as f64 * 8.0 / 1e6 / t.elapsed().as_secs_f64();
-    let data: Vec<u8> = (0..BULK).map(|i| i as u8).collect();
-    let t = Instant::now();
-    conn.write_all(&data).await.unwrap();
-    conn.read_exact(&mut b).await.expect("bulk upload survives");
-    println!("bulk up: {:.1} Mbit/s", mbps(t));
-    let t = Instant::now();
-    let mut down = vec![0u8; BULK];
-    conn.read_exact(&mut down)
-        .await
-        .expect("bulk download survives");
-    println!("bulk down: {:.1} Mbit/s", mbps(t));
-    assert!(down == data);
+    common::measure(client, server).await;
 }
 
 async fn run(var: &str, layout: Layout) {

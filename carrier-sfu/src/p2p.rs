@@ -79,7 +79,7 @@ impl PeerConnectionEventHandler for ConnHandler {
     }
 }
 
-fn configuration(ice_servers: &[String]) -> RTCConfiguration {
+pub(crate) fn configuration(ice_servers: &[String]) -> RTCConfiguration {
     let builder = RTCConfigurationBuilder::new();
     if ice_servers.is_empty() {
         builder.build()

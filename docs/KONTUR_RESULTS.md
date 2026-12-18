@@ -7,47 +7,75 @@ Measured against the user's two Kontur accounts (5 spaces each, 10 total).
 
 ## Provisioning worker — working
 
-`worker/worker.cjs`, rewritten for the real account shape:
+`worker/worker.cjs`:
 
 - **Dynamic space discovery.** After login the account lands on a "choose a space to enter" chooser
-  listing every space (`Company <sub>.ktalk.ru`). The worker reads all of them, instead of the old
-  single `KONTUR_WARM_SPACE`. A single-space account that lands straight on its space still works.
-- **One room per space.** Each discovered space gets one room (`Start quick call` → room URL),
-  cached and reused; a replacement is created only after the server `recycle`s a dead one.
+  listing every space (`<sub>.ktalk.ru`). The worker reads all of them; a single-space account that
+  lands straight on its space works too.
+- **Deterministic stable rooms, no UI creation.** A Kontur room short is just a free-form path —
+  `GET /api/rooms/{anything}` resolves any name anonymously (`conferenceId = {short}_{hash}`,
+  `allowAnonymous: true`), even a short that was never "created", and the 40-minute cap ends a
+  *meeting*, not the room name. So the worker no longer clicks "Start quick call": it derives one
+  **stable short per space** (`mt1` + a hash of the space host) and hands out
+  `https://{space}.ktalk.ru/{short}`. The URL is identical across restarts, so the worker never
+  breeds a new room and client and server always target the same one. Room creation and the
+  dead/recycle dance are gone (a named room is never dead).
 - **Multiple accounts.** `KONTUR_ACC<N>_MAIL` + `KONTUR_COMMON_PASSWORD`, one persistent Chromium
-  context per account.
-- Bugs fixed vs. the old single-space worker: login no longer closes sibling space pages (it did,
-  via "close all other pages", which would nuke a warm space when provisioning another); the chooser
-  is detected by its "Choose a space" heading, not an exact "Enter" label that these accounts do not
-  show.
+  context per account; login persists under `profiles/<account>`.
 
-Live run (account 1): logged in, discovered its **5 spaces**, provisioned one room in each, and
-`list` returned all 5 tagged with the account. Direct per-space navigation works on the shared auth
-cookie (no bounce through the app entrance). Login persists under `profiles/<account>`.
+Live: account 1 logged in, discovered its **5 spaces**, and `list` returned the same 5 stable room
+URLs on every restart (verified identical across two runs). Login still needs the browser only to
+discover spaces, not to make rooms.
 
-Not yet handled: autonomous re-login on mid-run session expiry; confirming a room is still
-re-enterable after a full 40-minute meeting reset before relying on reuse.
+## Native carrier — DataChannel, working and measured
 
-## Native carrier — hybrid design (VP8 bulk + DataChannel control)
+`carrier-sfu/src/kontur.rs`. Kontur is a Jitsi fork, so the carrier is the Jitsi carrier
+(`carrier-sfu/src/jitsi.rs`, DataChannel) plus a small anonymous REST bootstrap. The shared join
+path is factored into `jitsi::join_room(&Join)`; the Kontur carrier only builds the `Join`
+differently. Live test: `carrier-sfu/tests/kontur_live.rs` (`KONTUR_ROOM_URL=… cargo test … --test
+kontur_live -- --ignored`).
 
-Target: VP8 video track carries the bulk (~10 Mbit/s per room, stability and low loss over peak
-throughput); the DataChannel is available on Kontur and carries only the non-bulk control traffic
-(the bridge's `ReceiverVideoConstraints`, the carrier handshake, and the data acknowledgements /
-retransmit requests). This is the hybrid that the Jitsi VP8 investigation pointed to: there,
-forwarding needed `ReceiverVideoConstraints` over a bridge channel, and a channel-free endpoint had
-no way to send it — Kontur gives us that channel.
+### What was wrong in the plan, and the fixes (all found live)
 
-### Signaling gate (in progress)
+- **The WebSocket endpoint.** `GET /xmpp-websocket?room=…&token=…&lists=true` returns **HTTP 200,
+  not a 101 upgrade — even with the token** (this was the earlier dead-end). The form that upgrades
+  is the priority one: `wss://{space}.ktalk.ru/jitsi/xmpp-websocket?room={conferenceId}&sessionToken={token}`
+  → **101 Switching Protocols**. (The REST prefix was already known-good: `POST /api/authorize/session`
+  with a 15-char `anonymousSecret` → token, then `GET /api/rooms/{short}` → `conferenceId`.)
+- **Bogus `srflx` candidate.** Kontur's JVB advertises the real bridge as a `typ host` candidate and,
+  next to it, a `typ srflx` candidate whose *mapped* address is `127.0.0.1` (its `raddr` is the true
+  public IP — a misconfigured STUN mapping). The Jitsi carrier preferred `srflx`, so it bound ICE to
+  loopback and every packet to the public bridge failed `EINVAL`. Fixed in `bridge_addr`: ignore
+  non-routable (loopback / unspecified) candidates when choosing the address to route to. Jitsi is
+  unaffected (its `srflx` is the public address). Regression-tested in `jitsi::tests`.
+- **XMPP domains.** `meet.jitsi` / `muc.meet.jitsi` / `focus.meet.jitsi` (the docker-jitsi internal
+  domains) are correct — the join did **not** stall after the upgrade; focus, MUC and
+  `session-initiate` all worked on the first try. Overridable in `KonturConfig` if a deployment
+  differs.
+- **Kontur STUN** (`stun:stun1.ktalk.host:34788`, `stun:stun3.ktalk.host:34788`) is passed to the
+  PeerConnection.
 
-Kontur is a Jitsi fork, so the carrier should reuse the Jitsi signaling (`carrier-sfu/src/jitsi.rs`:
-XMPP over WebSocket, focus, MUC, Jingle). Differences found so far against a live space:
+### Measured (two anonymous endpoints, one room, through the relay)
 
-- `https://<space>/xmpp-websocket` returns **HTTP 200, not a `101` WebSocket upgrade** the way our
-  Jitsi deployments do, so the anonymous `wss://…/xmpp-websocket?room=…` path does not apply
-  unchanged. Likely a JWT-authenticated signaling endpoint (the browser session holds the token);
-  the join path is not yet established.
-- `config.js` at the space root returned nothing matching the Jitsi config shape.
+One room, DataChannel, 128 KiB window, 8 MiB each way, release build:
 
-Next: capture how the authenticated web client reaches the bridge (endpoint path, token, MUC/focus
-domains) from a provisioned room, then adapt the Jitsi carrier's signaling to it before building the
-VP8 + DataChannel data plane.
+| | join | TCP round trip, median (max) | bulk up / down |
+|---|---|---|---|
+| Kontur, one room | 1.2–2.7 s | ~48 ms (50 ms) | **5.8 / 5.9 Mbit/s** |
+
+So one Kontur room carries ~5.8 Mbit/s — essentially the same ceiling as self-hosted Jitsi
+(~5.5 Mbit/s), so the per-room cap is not lower on Kontur and the DataChannel path is sufficient.
+Aggregate scales with rooms (10 available), as on Jitsi.
+
+Known limitation (not fixed; a test artifact of reusing a room): if a prior endpoint crashed without
+leaving cleanly, its presence lingers in the MUC for a few seconds, and a new join can get
+`session-initiate` before it sees the real peer — the carrier errors "session offered without a
+peer". On a clean room it joins first try; the higher layer can retry. Not worth handling until it
+proves to be a real problem.
+
+## Next — VP8 bulk + DataChannel control (in progress)
+
+DataChannel-only is proven. Next is the hybrid the Jitsi VP8 investigation pointed to: a VP8 video
+track carries the bulk for higher per-room throughput while the DataChannel carries control
+(`ReceiverVideoConstraints`, handshake, acks/retransmits). Target is *stable* extra bandwidth —
+tuned conservatively to avoid packet loss and RTT spikes, not peak rate.

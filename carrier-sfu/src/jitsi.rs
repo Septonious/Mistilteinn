@@ -35,7 +35,7 @@ use mistilteinn_transport::{Caps, Error, Link, Result};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, RTCSessionDescription};
 
-use crate::p2p::{wrtc_err, ConnHandler};
+use crate::p2p::{configuration, wrtc_err, ConnHandler};
 use crate::{sfu_caps, SFU_MAX_MESSAGE};
 
 /// Largest MT/1 batch whose base64 `EndpointMessage` (with up to 256 bytes of envelope) still fits
@@ -86,7 +86,39 @@ pub struct JitsiConfig {
     pub wait: Duration,
 }
 
+/// The SFU-agnostic join target: the WebSocket URL to open, the XMPP domain/MUC the signaling
+/// addresses, the room (MUC) name, and any ICE servers. Both carriers build one of these and hand it
+/// to [`join_room`]; only how they fill it differs (Jitsi from a [`JitsiConfig`], Kontur from its
+/// REST bootstrap).
+#[derive(Clone, Debug)]
+pub struct Join {
+    /// Full signaling WebSocket URL, including any query (Kontur appends `&token=…`).
+    pub ws_url: String,
+    /// XMPP domain used in `to=` and to derive `focus.{domain}`.
+    pub domain: String,
+    /// MUC component that hosts the rooms.
+    pub muc: String,
+    /// MUC room name; both endpoints use the same one (Kontur: the `conferenceId`).
+    pub room: String,
+    /// STUN/TURN URLs for the PeerConnection (empty = rely on the bridge's own candidates).
+    pub ice: Vec<String>,
+    /// How long [`join_room`] may take, including waiting for the peer to join.
+    pub wait: Duration,
+}
+
 impl JitsiConfig {
+    /// The join target for this Jitsi deployment: the anonymous `xmpp-websocket` URL, no ICE servers.
+    pub fn to_join(&self) -> Join {
+        Join {
+            ws_url: format!("wss://{}/xmpp-websocket?room={}", self.host, self.room),
+            domain: self.domain.clone(),
+            muc: self.muc.clone(),
+            room: self.room.clone(),
+            ice: vec![],
+            wait: self.wait,
+        }
+    }
+
     /// A package-installed deployment: the XMPP domain is the public hostname.
     pub fn standard(host: &str, room: &str, wait: Duration) -> JitsiConfig {
         JitsiConfig {
@@ -126,15 +158,21 @@ impl Carrier for JitsiCarrier {
 
 /// Joins the room, waits for the peer, and returns a link to it through the bridge.
 pub async fn connect(cfg: &JitsiConfig) -> Result<JitsiLink> {
-    timeout(cfg.wait, establish(cfg))
-        .await
-        .map_err(|_| wrtc_err("timed out joining the Jitsi room"))?
+    join_room(&cfg.to_join()).await
 }
 
-async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
+/// Joins any Jitsi-family room described by a [`Join`], waits for the peer, and returns the link.
+/// The shared entry point: the Kontur carrier reaches the same signaling through this.
+pub async fn join_room(j: &Join) -> Result<JitsiLink> {
+    timeout(j.wait, establish(j))
+        .await
+        .map_err(|_| wrtc_err("timed out joining the room"))?
+}
+
+async fn establish(j: &Join) -> Result<JitsiLink> {
     let nick = format!("{:08x}", rand::random::<u32>());
-    let mut xmpp = Xmpp::login(cfg).await?;
-    xmpp.join(cfg, &nick).await?;
+    let mut xmpp = Xmpp::login(j).await?;
+    xmpp.join(j, &nick).await?;
 
     let mut peer: Option<String> = None;
     let (peer, focus, sid, offer) = loop {
@@ -162,6 +200,7 @@ async fn establish(cfg: &JitsiConfig) -> Result<JitsiLink> {
     let gathered = Arc::new(Notify::new());
     let (dc_tx, _dc_rx) = mpsc::unbounded_channel();
     let pc = PeerConnectionBuilder::new()
+        .with_configuration(configuration(&j.ice))
         .with_handler(Arc::new(ConnHandler {
             gathered: gathered.clone(),
             dc_tx,
@@ -430,23 +469,21 @@ struct Xmpp {
 }
 
 impl Xmpp {
-    async fn login(cfg: &JitsiConfig) -> Result<Xmpp> {
-        let mut req = format!("wss://{}/xmpp-websocket?room={}", cfg.host, cfg.room)
-            .into_client_request()
-            .map_err(wrtc_err)?;
+    async fn login(j: &Join) -> Result<Xmpp> {
+        let mut req = j.ws_url.clone().into_client_request().map_err(wrtc_err)?;
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("xmpp"));
         let (ws, _) = connect_async(req).await.map_err(wrtc_err)?;
         let mut x = Xmpp {
             ws,
-            domain: cfg.domain.clone(),
+            domain: j.domain.clone(),
             jid: String::new(),
             occupant: String::new(),
             next_id: 0,
         };
         let open = format!(
             "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='{}' version='1.0'/>",
-            esc(&cfg.domain)
+            esc(&j.domain)
         );
         x.send(open.clone()).await?;
         x.until(|e| matches!(e, Event::Features)).await?;
@@ -469,14 +506,14 @@ impl Xmpp {
         Ok(x)
     }
 
-    async fn join(&mut self, cfg: &JitsiConfig, nick: &str) -> Result<()> {
-        let room = format!("{}@{}", cfg.room, cfg.muc);
+    async fn join(&mut self, j: &Join, nick: &str) -> Result<()> {
+        let room = format!("{}@{}", j.room, j.muc);
         let ask = format!(
             "<conference xmlns='http://jitsi.org/protocol/focus' room='{}' machine-uid='{:032x}'/>",
             esc(&room),
             rand::random::<u128>()
         );
-        let focus = format!("focus.{}", cfg.domain);
+        let focus = format!("focus.{}", j.domain);
         loop {
             self.iq("set", &focus, &ask).await?;
             let reply = self
@@ -747,6 +784,8 @@ fn bridge_addr(offer: &str) -> Option<SocketAddrV4> {
             let addr = SocketAddrV4::new(f.get(4)?.parse().ok()?, f.get(5)?.parse().ok()?);
             Some((f.get(7) == Some(&"srflx"), addr))
         })
+        // Routable only: Kontur's JVB advertises a bogus 127.0.0.1 srflx next to the real host one.
+        .filter(|(_, addr)| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
         .collect();
     let public = candidates.iter().find(|(srflx, _)| *srflx);
     public.or(candidates.first()).map(|(_, addr)| *addr)
@@ -845,6 +884,10 @@ mod tests {
             bridge_addr(&private_first),
             Some("192.0.2.1:10000".parse().unwrap())
         );
+        // Kontur's JVB pairs the real host candidate with a bogus 127.0.0.1 srflx: take the host one.
+        let kontur = "a=candidate:1 1 udp 2130706431 89.169.18.11 10002 typ host\r\n\
+                      a=candidate:2 1 udp 1694498815 127.0.0.1 10002 typ srflx raddr 89.169.18.11 rport 10002\r\n";
+        assert_eq!(bridge_addr(kontur), Some("89.169.18.11:10002".parse().unwrap()));
     }
 
     #[test]

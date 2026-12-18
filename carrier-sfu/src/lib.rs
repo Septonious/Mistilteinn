@@ -32,6 +32,7 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::PeerConnection;
 
 pub mod jitsi;
+pub mod kontur;
 pub mod p2p;
 
 /// The SFU relay message cap. A Jitsi `EndpointMessage` and this webrtc build's DataChannel receive
