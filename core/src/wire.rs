@@ -33,6 +33,8 @@ pub mod tlv {
     pub const CLOSE: u8 = 0x0A;
     pub const RESET: u8 = 0x0B;
     pub const CREDIT: u8 = 0x0C; // reserved: optional credit-based flow control (see mux)
+                                 // 0x0D reserved for CARRIER_STATUS_REQ (spec §17.6).
+    pub const MIGRATE: u8 = 0x0E; // session-migration barrier: old link drained, switch (mux §6.4)
 }
 
 /// Framing errors.
