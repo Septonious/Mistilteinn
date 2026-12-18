@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
 use mistilteinn_transport::{Caps, Error, Result};
+use rtc::rtp;
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
@@ -59,6 +60,8 @@ pub(crate) fn wrtc_err<E: std::fmt::Display>(e: E) -> Error {
 pub(crate) struct ConnHandler {
     pub(crate) gathered: Arc<Notify>,
     pub(crate) dc_tx: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
+    /// Set in VP8 mode: where the peer's forwarded RTP packets go (the data plane's receiver).
+    pub(crate) rtp_tx: Option<mpsc::UnboundedSender<rtp::Packet>>,
 }
 
 #[async_trait]
@@ -76,19 +79,14 @@ impl PeerConnectionEventHandler for ConnHandler {
     }
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         log::info!("remote track opened");
+        let Some(rtp_tx) = self.rtp_tx.clone() else {
+            return; // not in VP8 mode (p2p / DataChannel)
+        };
         tokio::spawn(async move {
-            let (mut packets, mut bytes) = (0u64, 0usize);
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(p) = event {
-                    packets += 1;
-                    bytes += p.payload.len();
-                    if packets == 1 || packets % 50 == 0 {
-                        log::info!(
-                            "remote track: {packets} RTP packets, {bytes} payload bytes \
-                             (ssrc {}, pt {})",
-                            p.header.ssrc,
-                            p.header.payload_type
-                        );
+                    if rtp_tx.send(p).is_err() {
+                        return; // the plane's receiver went away
                     }
                 }
             }
@@ -131,6 +129,7 @@ pub async fn connect(
     let handler = Arc::new(ConnHandler {
         gathered: gathered.clone(),
         dc_tx,
+        rtp_tx: None,
     });
     let pc = PeerConnectionBuilder::new()
         .with_configuration(configuration(ice_servers))

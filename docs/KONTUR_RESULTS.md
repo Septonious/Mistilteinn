@@ -90,9 +90,47 @@ video over the DataChannel. **Both peers' `on_track` received the forwarded RTP*
 DataChannel comes up alongside it (control channel for the hybrid is in place). This is the
 feasibility proof; no data rides the VP8 track yet.
 
-### Next: the VP8 data plane
+### VP8 data plane — working and measured
 
-Carry MT/1 chunks inside the VP8 payload (each RTP packet a standalone keyframe so JVB forwards it;
-≤ ~1200 bytes/packet), with an ARQ layer over the lossy/reordering RTP — sequence numbers on the
-video, cumulative acks + retransmit requests on the DataChannel — and conservative pacing. Measure
-per-room throughput and loss/RTT against the DataChannel's ~5.8 Mbit/s before keeping it.
+`carrier-sfu/src/vp8.rs`. Bulk MT/1 batches ride the VP8 track; the DataChannel carries control and
+doubles as the **repair path** (no second ARQ over the video — a lost video packet costs one
+DataChannel round trip). Design per the mid-build review: it is still a NAK-ARQ, so the sequencing
+(out-of-order arrival, dedup of a chunk that arrives both on video and as a retransmit, in-order
+delivery) lives in a pure, unit-tested reassembler.
+
+- **Framing.** Each RTP packet = a 16×16 VP8 keyframe prefix (so the bridge forwards it; the receiver
+  finds our header by the `9d 01 2a` start code, surviving any descriptor rewrite) + a 64-bit
+  sequence + ≤1000 data bytes. `send` length-prefixes each batch into one byte stream, cut into
+  sequenced packets; the receiver reassembles in order and splits the batches back out.
+- **Repair.** Receiver cumulatively acks delivered bytes (flow control) and lists gaps over the
+  DataChannel; the sender resends those slices over the DataChannel (ordered, lossless).
+- **Pacing.** Token-paced to a target rate, **hard-capped at 100 Mbit/s** (`MAX_BPS`), so on a lossy
+  path `loss% × rate` stays under the repair leg's ~5.5 Mbit/s. Default 20 Mbit/s, 1 MiB window.
+  Tunable for probing with `KONTUR_VP8_BPS` / `KONTUR_VP8_WINDOW` (window in KiB).
+
+Measured live, two anonymous endpoints, one room, through the relay (datacenter path, <1% loss),
+64 MiB each way to reach steady state:
+
+| tuning | bulk up / down | repair bytes | RTT |
+|---|---|---|---|
+| 100 Mbit cap, 16 MiB window, CHUNK 1000, per-packet pacing | 13.7 / 14.9 Mbit/s | 0 | flat |
+| + CHUNK 1160 + batched pacing (**current**) | **19.9 / 21.6 Mbit/s** | **0** | flat |
+
+Findings:
+
+- **The bridge's BWE opens under the all-keyframe stream** — it does *not* throttle the abnormal
+  shape. The earlier ~5 Mbit/s was our over-small flow-control window, not JVB.
+- **~3.7× the DataChannel** (21.6 vs 5.5 Mbit/s per room), zero loss, flat RTT. Nothing broke pushing
+  toward the 100 Mbit/s cap: the ceiling is **our sender** (one `write_rtp` per packet), not the
+  bridge and not loss. Two cheap wins took it from ~15 to ~21 Mbit/s: larger packets (CHUNK 1160,
+  still MTU-safe) and batching the pacing sleeps (a sub-ms `tokio::sleep` rounds up to ~1 ms, which
+  had capped the packet rate). Past ~21 Mbit/s would need parallel tracks or a webrtc-driver change
+  — not worth it for a tunnel, and the 100 Mbit/s hard cap stands regardless.
+- **Not yet measured: a genuinely lossy (cellular) path** — the real Kontur use case. There the
+  repair leg is the risk the review flagged (retransmit volume funnels through the ~5.5 Mbit/s
+  DataChannel). The pacing cap bounds it, and the plane logs repair bytes and gaps so loss can be
+  read live; if a real path shows loss high enough to saturate the repair leg, cap `KONTUR_VP8_BPS`
+  lower or add in-band (video-side) repair. Prove the simple scheme on a real path first.
+
+DataChannel mode stays the default (`DataMode::DataChannel`); VP8 is opt-in via
+`KonturConfig.mode = DataMode::Vp8` (live test: `KONTUR_MODE=vp8`).

@@ -25,7 +25,7 @@ use mistilteinn_manager::Carrier;
 use mistilteinn_router::CarrierDesc;
 use mistilteinn_transport::{Link, Result};
 
-use crate::jitsi::{join_room, DataMode, Join, JitsiLink};
+use crate::jitsi::{join_room, DataMode, Join};
 use crate::p2p::wrtc_err;
 
 /// Kontur's STUN servers (from ANet `providers/ktalk.rs`).
@@ -84,12 +84,12 @@ impl Carrier for KonturCarrier {
         self.desc
     }
     async fn connect(&self) -> Result<Box<dyn Link>> {
-        Ok(Box::new(connect(&self.config).await?))
+        connect(&self.config).await
     }
 }
 
 /// Bootstraps an anonymous guest session, then joins the room through the Jitsi carrier.
-pub async fn connect(cfg: &KonturConfig) -> Result<JitsiLink> {
+pub async fn connect(cfg: &KonturConfig) -> Result<Box<dyn Link>> {
     let (token, conference_id) = bootstrap(&cfg.domain, &cfg.short).await?;
     let join = Join {
         ws_url: format!(

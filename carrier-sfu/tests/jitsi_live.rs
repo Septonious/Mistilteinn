@@ -164,8 +164,8 @@ async fn multi_room() {
     for (i, c, s) in links {
         let (ck, sk) = (generate_keypair(), generate_keypair());
         let (client, server) = tokio::join!(
-            Session::connect(Box::new(c), &ck.private, &sk.public, b""),
-            Session::accept(Box::new(s), &sk.private, b""),
+            Session::connect(c, &ck.private, &sk.public, b""),
+            Session::accept(s, &sk.private, b""),
         );
         tokio::spawn(serve(server.expect("server handshake").0));
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();

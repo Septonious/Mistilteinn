@@ -33,5 +33,5 @@ async fn two_anonymous_endpoints_relay_one_room() {
     let server = server.expect("server joins the room");
     println!("both joined in {:?}", start.elapsed());
 
-    common::measure(Box::new(client), Box::new(server)).await;
+    common::measure(client, server).await;
 }

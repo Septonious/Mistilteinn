@@ -36,7 +36,6 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, RTCSessionDescription};
 
 use rtc::interceptor::Registry;
-use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_VP8};
@@ -44,9 +43,10 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
-use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 
 use crate::p2p::{configuration, wrtc_err, ConnHandler};
+use crate::vp8;
 use crate::{sfu_caps, SFU_MAX_MESSAGE};
 
 /// Largest MT/1 batch whose base64 `EndpointMessage` (with up to 256 bytes of envelope) still fits
@@ -178,24 +178,25 @@ impl Carrier for JitsiCarrier {
         self.desc
     }
     async fn connect(&self) -> Result<Box<dyn Link>> {
-        Ok(Box::new(connect(&self.config).await?))
+        connect(&self.config).await
     }
 }
 
 /// Joins the room, waits for the peer, and returns a link to it through the bridge.
-pub async fn connect(cfg: &JitsiConfig) -> Result<JitsiLink> {
+pub async fn connect(cfg: &JitsiConfig) -> Result<Box<dyn Link>> {
     join_room(&cfg.to_join()).await
 }
 
-/// Joins any Jitsi-family room described by a [`Join`], waits for the peer, and returns the link.
-/// The shared entry point: the Kontur carrier reaches the same signaling through this.
-pub async fn join_room(j: &Join) -> Result<JitsiLink> {
+/// Joins any Jitsi-family room described by a [`Join`], waits for the peer, and returns the link
+/// (a DataChannel [`JitsiLink`] or, in VP8 mode, a [`vp8::Vp8Link`]). The shared entry point: the
+/// Kontur carrier reaches the same signaling through this.
+pub async fn join_room(j: &Join) -> Result<Box<dyn Link>> {
     timeout(j.wait, establish(j))
         .await
         .map_err(|_| wrtc_err("timed out joining the room"))?
 }
 
-async fn establish(j: &Join) -> Result<JitsiLink> {
+async fn establish(j: &Join) -> Result<Box<dyn Link>> {
     let nick = format!("{:08x}", rand::random::<u32>());
     let mut xmpp = Xmpp::login(j).await?;
     xmpp.join(j, &nick).await?;
@@ -232,11 +233,15 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
     let local_ip = route_to_bridge(&offer)?;
     let gathered = Arc::new(Notify::new());
     let (dc_tx, _dc_rx) = mpsc::unbounded_channel();
+    // In VP8 mode the bridge forwards the peer's track to on_track; route those RTP packets to the
+    // data plane's receiver.
+    let (rtp_tx, rtp_rx) = mpsc::unbounded_channel();
     let mut builder = PeerConnectionBuilder::new()
         .with_configuration(configuration(&j.ice))
         .with_handler(Arc::new(ConnHandler {
             gathered: gathered.clone(),
             dc_tx,
+            rtp_tx: video.then_some(rtp_tx),
         }))
         .with_udp_addrs(vec![format!("{local_ip}:0")])
         .with_data_channel_send_buffer_limit(SEND_BUFFER);
@@ -256,26 +261,20 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
     pc.set_remote_description(offer).await.map_err(wrtc_err)?;
     let track = if video {
         let ssrc = rand::random::<u32>();
-        let track = Arc::new(
-            TrackLocalStaticSample::new(
-                std::time::Instant::now(),
-                MediaStreamTrack::new(
-                    format!("{nick}-stream"),
-                    format!("{nick}-v0"),
-                    format!("{nick}-v0"),
-                    RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(ssrc),
-                            ..Default::default()
-                        },
-                        codec: vp8_codec().rtp_codec,
-                        ..Default::default()
-                    }],
-                ),
-            )
-            .map_err(wrtc_err)?,
-        );
+        let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            format!("{nick}-stream"),
+            format!("{nick}-v0"),
+            format!("{nick}-v0"),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: vp8_codec().rtp_codec,
+                ..Default::default()
+            }],
+        )));
         let sender = pc.add_track(track.clone()).await.map_err(wrtc_err)?;
         Some((track, sender, ssrc))
     } else {
@@ -294,51 +293,75 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
     let accept = session_accept(&local.sdp, &sid, &xmpp.jid, video.then_some(&*source))
         .ok_or_else(|| wrtc_err("incomplete local SDP"))?;
     xmpp.iq("set", &focus, &accept).await?;
+
+    log::info!("session accepted from {local_ip}; opening the bridge channel");
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let closer = Closer(Arc::new(Notify::new()));
+    let close = closer.0.clone();
+
+    // VP8 data plane: bulk on the track, control + repair on the DataChannel.
     if let Some((track, sender, ssrc)) = track {
-        let params = sender.get_parameters().await.map_err(wrtc_err)?;
-        let pt = params
+        let pt = sender
+            .get_parameters()
+            .await
+            .map_err(wrtc_err)?
             .rtp_parameters
             .codecs
             .first()
             .map(|c| c.payload_type)
             .ok_or_else(|| wrtc_err("VP8 was not negotiated"))?;
-        tokio::spawn(keep_video_alive(track, ssrc, pt));
+        let (link, ctrls) = vp8::start(track, dc.clone(), peer.clone(), ssrc, pt, rtp_rx, closer);
+        tokio::spawn(driver(xmpp, dc, Arc::new(pc), peer, Some(ctrls)).run(close, ready_tx));
+        ready_rx.await.map_err(|_| Error::Closed)?;
+        return Ok(Box::new(link));
     }
 
-    log::info!("session accepted from {local_ip}; opening the bridge channel");
-
+    // DataChannel data plane.
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     let (acked_tx, acked) = watch::channel(0);
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let closer = Closer(Arc::new(Notify::new()));
-    tokio::spawn(
-        Driver {
-            xmpp,
-            dc: dc.clone(),
-            pc: Arc::new(pc),
-            peer: peer.clone(),
-            video,
-            msg_tx,
-            acked_tx,
-            next: 0,
-            received: 0,
-            acked_up_to: 0,
-        }
-        .run(closer.0.clone(), ready_tx),
-    );
+    let mut d = driver(xmpp, dc.clone(), Arc::new(pc), peer.clone(), None);
+    d.msg_tx = Some(msg_tx);
+    d.acked_tx = Some(acked_tx);
+    tokio::spawn(d.run(close, ready_tx));
     ready_rx.await.map_err(|_| Error::Closed)?;
-    Ok(JitsiLink {
+    Ok(Box::new(JitsiLink {
         dc,
         peer,
         sent: AsyncMutex::new((0, 0)),
         acked,
         rx: AsyncMutex::new(msg_rx),
         closer,
-    })
+    }))
+}
+
+/// A driver for one room, in either data mode. `vp8` present means bulk rides the VP8 track and the
+/// DataChannel carries only control; absent means the DataChannel carries the data itself (and
+/// `msg_tx`/`acked_tx` must be set).
+fn driver(
+    xmpp: Xmpp,
+    dc: Arc<dyn DataChannel>,
+    pc: Arc<dyn PeerConnection>,
+    peer: String,
+    vp8: Option<vp8::Ctrls>,
+) -> Driver {
+    Driver {
+        xmpp,
+        dc,
+        pc,
+        peer,
+        video: vp8.is_some(),
+        vp8,
+        msg_tx: None,
+        acked_tx: None,
+        next: 0,
+        received: 0,
+        acked_up_to: 0,
+    }
 }
 
 /// Tells the driver to leave the room, also when a half-built or live link is simply dropped.
-struct Closer(Arc<Notify>);
+pub(crate) struct Closer(pub(crate) Arc<Notify>);
 
 impl Drop for Closer {
     fn drop(&mut self) {
@@ -404,8 +427,11 @@ struct Driver {
     peer: String,
     /// Whether to ask the bridge for the peer's video.
     video: bool,
-    msg_tx: mpsc::UnboundedSender<Vec<u8>>,
-    acked_tx: watch::Sender<u64>,
+    /// Present in VP8 mode: route the DataChannel's control (acks, needs, retransmits) to the plane.
+    vp8: Option<vp8::Ctrls>,
+    /// Set in DataChannel mode: where received data and the peer's byte-acks go.
+    msg_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    acked_tx: Option<watch::Sender<u64>>,
     next: u64,
     received: u64,
     acked_up_to: u64,
@@ -455,13 +481,18 @@ impl Driver {
                             let _ = r.send(());
                         },
                         Some(Payload::Acked(bytes)) => {
-                            self.acked_tx.send_if_modified(|a| {
-                                let newer = bytes > *a;
-                                *a = (*a).max(bytes);
-                                newer
-                            });
+                            if let Some(tx) = &self.acked_tx {
+                                tx.send_if_modified(|a| {
+                                    let newer = bytes > *a;
+                                    *a = (*a).max(bytes);
+                                    newer
+                                });
+                            }
                         }
                         Some(Payload::Data(n, data)) => {
+                            let Some(msg_tx) = self.msg_tx.clone() else {
+                                continue; // not in DataChannel mode
+                            };
                             if n != self.next {
                                 return Err(wrtc_err(format!(
                                     "the bridge dropped a message: expected {}, got {n}, \
@@ -471,12 +502,23 @@ impl Driver {
                             }
                             self.next += 1;
                             self.received += data.len() as u64;
-                            self.msg_tx.send(data).map_err(|_| Error::Closed)?;
+                            msg_tx.send(data).map_err(|_| Error::Closed)?;
                             if self.received - self.acked_up_to >= ACK_EVERY {
                                 self.ack_bytes().await?;
                             }
                         }
-                        None => {} // the bridge's own notifications
+                        // In VP8 mode the DataChannel carries only control; route it to the plane.
+                        None => if let Some(ctrls) = &self.vp8 {
+                            match vp8::unwrap_ctrl(&m.data, &self.peer) {
+                                Some(vp8::Ctrl::Rx(seq, data)) => {
+                                    let _ = ctrls.to_receiver.send((seq, data));
+                                }
+                                Some(c) => {
+                                    let _ = ctrls.to_sender.send(c);
+                                }
+                                None => {} // the bridge's own notifications
+                            }
+                        },
                     },
                     Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
                         return Err(Error::Closed);
@@ -485,7 +527,7 @@ impl Driver {
                 },
                 _ = syn.tick(), if open && ready.is_some() => self.say("syn").await?,
                 _ = ack_soon.tick(), if self.received > self.acked_up_to => self.ack_bytes().await?,
-                _ = ack_idle.tick(), if ready.is_none() => self.ack_bytes().await?,
+                _ = ack_idle.tick(), if ready.is_none() && self.msg_tx.is_some() => self.ack_bytes().await?,
                 _ = ping.tick() => {
                     if heard.elapsed() > SIGNALING_DEAD {
                         return Err(wrtc_err("signaling went silent"));
@@ -996,28 +1038,6 @@ fn vp8_codec() -> RTCRtpCodecParameters {
             rtcp_feedback: vec![],
         },
         payload_type: 100,
-    }
-}
-
-/// A 16x16 black VP8 keyframe (libvpx), sent so the bridge sees a live video source.
-const VP8_KEYFRAME: [u8; 31] = [
-    0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00, 0x00, 0x47, 0x08, 0x85, 0x85, 0x88,
-    0x85, 0x84, 0x88, 0x02, 0x02, 0x00, 0x0c, 0x0d, 0x60, 0x00, 0xfe, 0xff, 0xab, 0x50, 0x80,
-];
-
-async fn keep_video_alive(track: Arc<TrackLocalStaticSample>, ssrc: u32, pt: u8) {
-    let mut tick = interval(Duration::from_millis(100));
-    loop {
-        tick.tick().await;
-        let sample = Sample {
-            data: bytes::Bytes::from_static(&VP8_KEYFRAME),
-            duration: Duration::from_millis(100),
-            ..Sample::new(std::time::Instant::now())
-        };
-        if let Err(e) = track.write_sample(ssrc, pt, &sample, &[]).await {
-            log::info!("video keepalive stopped: {e}");
-            return;
-        }
     }
 }
 
