@@ -81,5 +81,6 @@ pub trait Link: Send + Sync {
 }
 
 pub mod estimate;
+pub mod fault;
 pub mod loopback;
 pub mod probe;

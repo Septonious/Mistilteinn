@@ -280,12 +280,21 @@ async fn writer_loop(
                 while let Ok(req) = write_rx.try_recv() {
                     drained.push(req);
                 }
-                send_batches(&mut sealer, &link, &drained, max_message(&link)).await;
+                // Try to drain queued records onto the OLD link (lossless when it is still up), then a
+                // MIGRATE barrier tells the peer the old link is fully delivered.
+                let sent = send_batches(&mut sealer, &link, &drained, max_message(&link)).await;
                 if let Ok(barrier) = sealer.seal(CONTROL_LANE, &control_tlv(tlv::MIGRATE, new_epoch as u64)) {
                     let _ = link.send(&wire::batch(&[&barrier])).await;
                 }
                 link = new_link;
                 sealer = Sealer::new(root, new_epoch, dir);
+                // Abrupt failure: the old link was already dead, so records it did not carry never
+                // reached the peer — re-drive them onto the new link so the handover loses nothing
+                // (§6.4 P6 hardening). Re-sealed at the new epoch; the peer saw none of them on the
+                // dead link, so there is no duplicate.
+                if sent < drained.len() {
+                    send_batches(&mut sealer, &link, &drained[sent..], max_message(&link)).await;
+                }
             }
             maybe = write_rx.recv() => {
                 let Some(first) = maybe else { return }; // session dropped
@@ -310,15 +319,18 @@ fn max_message(link: &Arc<dyn Link>) -> usize {
 
 /// Seals each request and sends them as one or more coalesced batches, each capped at the carrier's
 /// max message (e.g. JVB's ~16 KiB `EndpointMessage`). A batch is version(1) + Σ(uvarint len +
-/// record). Returns false if the link failed mid-send.
+/// record). Returns the number of leading `reqs` whose records reached the link; a short count means
+/// the link failed mid-send and the caller still owns the rest (used to re-drive them onto a new link
+/// after an abrupt migrate — §6.4).
 /// shortcut: a single record larger than the cap is still sent alone — keep app sends packet-sized;
-/// upgrade: fragment oversized records.
+/// upgrade: fragment oversized records. Assumes sealing succeeds 1:1 with `reqs` (a seal error only
+/// on counter exhaustion, which forces a rekey anyway), so the count maps back to `reqs`.
 async fn send_batches(
     sealer: &mut Sealer,
     link: &Arc<dyn Link>,
     reqs: &[WriteReq],
     max: usize,
-) -> bool {
+) -> usize {
     let mut sealed: Vec<Vec<u8>> = Vec::with_capacity(reqs.len());
     for req in reqs {
         if let Ok(r) = sealer.seal(req.lane, &req.data) {
@@ -339,10 +351,10 @@ async fn send_batches(
         }
         let refs: Vec<&[u8]> = sealed[start..i].iter().map(|v| v.as_slice()).collect();
         if link.send(&wire::batch(&refs)).await.is_err() {
-            return false;
+            return start; // reqs[..start] crossed; the dying link dropped the rest
         }
     }
-    true
+    sealed.len()
 }
 
 /// Byte length of `n` as an unsigned LEB128 varint.

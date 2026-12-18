@@ -12,7 +12,7 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

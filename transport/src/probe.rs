@@ -675,4 +675,26 @@ mod tests {
         assert!(r.udp_egress_ok()); // the resolver answered over UDP
         assert_eq!(r.state, NetworkState::DnsOnly);
     }
+
+    // Live probe harness (scenario 9): runs the real anchors against the open internet and prints the
+    // classification. `#[ignore]` so the gate never depends on the network; run it manually, with
+    // iptables toggled around it, to confirm Healthy → Filtered (foreign anchors blocked) → DnsOnly
+    // (all six blocked). Public resolver so it works from any VPS.
+    #[tokio::test]
+    #[ignore]
+    async fn scenario9_probe_live() {
+        let cfg = ProbeConfig {
+            resolvers: vec!["8.8.8.8:53".parse().unwrap()],
+            ..ProbeConfig::default()
+        };
+        let r = assess(cfg).await;
+        println!(
+            "[S9] state={:?} foreign={:?} domestic={:?} dns={:?} udp_ok={}",
+            r.state,
+            r.foreign,
+            r.domestic,
+            r.dns(),
+            r.udp_egress_ok()
+        );
+    }
 }
