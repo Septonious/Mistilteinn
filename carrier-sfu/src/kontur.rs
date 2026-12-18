@@ -90,7 +90,8 @@ impl Carrier for KonturCarrier {
 
 /// Bootstraps an anonymous guest session, then joins the room through the Jitsi carrier.
 pub async fn connect(cfg: &KonturConfig) -> Result<Box<dyn Link>> {
-    let (token, conference_id) = bootstrap(&cfg.domain, &cfg.short).await?;
+    let name = crate::names::random();
+    let (token, conference_id) = bootstrap(&cfg.domain, &cfg.short, &name).await?;
     let join = Join {
         ws_url: format!(
             "wss://{}/jitsi/xmpp-websocket?room={}&sessionToken={}",
@@ -102,12 +103,14 @@ pub async fn connect(cfg: &KonturConfig) -> Result<Box<dyn Link>> {
         ice: STUN.iter().map(|s| s.to_string()).collect(),
         wait: cfg.wait,
         mode: cfg.mode,
+        name: Some(name),
     };
     join_room(&join).await
 }
 
-/// The two anonymous REST calls: returns `(session token, conferenceId)`.
-async fn bootstrap(domain: &str, short: &str) -> Result<(String, String)> {
+/// The two anonymous REST calls, with `name` as the guest display name: returns
+/// `(session token, conferenceId)`.
+async fn bootstrap(domain: &str, short: &str, name: &str) -> Result<(String, String)> {
     let origin = format!("https://{domain}");
     let referer = format!("{origin}/{short}");
     let http = reqwest::Client::new();
@@ -121,13 +124,12 @@ async fn bootstrap(domain: &str, short: &str) -> Result<(String, String)> {
             })
             .collect()
     };
-    let guest = format!("Гость {}", rand::rng().random_range(1000..10000));
     let session: Value = http
         .post(format!("{origin}/api/authorize/session"))
         .header("Accept", "application/json, text/plain, */*")
         .header("Origin", &origin)
         .header("Referer", &referer)
-        .json(&json!({"name": guest, "anonymousSecret": secret, "consentOnCreate": true}))
+        .json(&json!({"name": name, "anonymousSecret": secret, "consentOnCreate": true}))
         .send()
         .await
         .map_err(wrtc_err)?

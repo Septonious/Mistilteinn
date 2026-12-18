@@ -33,6 +33,7 @@ use webrtc::peer_connection::PeerConnection;
 
 pub mod jitsi;
 pub mod kontur;
+pub mod names;
 pub mod p2p;
 pub mod vp8;
 

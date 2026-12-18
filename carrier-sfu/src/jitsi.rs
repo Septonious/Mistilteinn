@@ -24,7 +24,7 @@ use futures_util::{SinkExt, StreamExt};
 use roxmltree::{Document, Node};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Notify};
 use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -129,6 +129,8 @@ pub struct Join {
     pub wait: Duration,
     /// How bulk data crosses the bridge.
     pub mode: DataMode,
+    /// Display name announced in MUC presence (for camouflage); `None` leaves presence nameless.
+    pub name: Option<String>,
 }
 
 impl JitsiConfig {
@@ -142,6 +144,7 @@ impl JitsiConfig {
             ice: vec![],
             wait: self.wait,
             mode: DataMode::DataChannel,
+            name: None,
         }
     }
 
@@ -201,12 +204,12 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
     let mut xmpp = Xmpp::login(j).await?;
     xmpp.join(j, &nick).await?;
 
-    let mut peer: Option<String> = None;
-    let (peer, focus, sid, offer) = loop {
+    // Wait for the focus's session offer. The peer is NOT taken from MUC presence: a ghost occupant
+    // left by a crashed session (common on a reused room) looks identical in presence and races the
+    // offer. The live peer is discovered later, over the data channel (see `discover_peer`).
+    let (focus, sid, offer) = loop {
         let frame = xmpp.recv().await?;
         match parse(&frame) {
-            Event::Joined(n) if peer.is_none() && n != nick && n != "focus" => peer = Some(n),
-            Event::Left(n) if peer.as_ref() == Some(&n) => peer = None,
             Event::Offer {
                 id,
                 from,
@@ -215,14 +218,12 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
                 video,
             } => {
                 xmpp.ack(&id, &from).await?;
-                // A session only starts with two occupants, whose presence precedes the offer.
-                let peer = peer.ok_or_else(|| wrtc_err("session offered without a peer"))?;
                 let offer = match (j.mode, video) {
                     (DataMode::DataChannel, _) => offer,
                     (DataMode::Vp8, Some(video)) => with_video(&offer, &video),
                     (DataMode::Vp8, None) => return Err(wrtc_err("bridge offered no VP8 video")),
                 };
-                break (peer, from, sid, offer);
+                break (from, sid, offer);
             }
             Event::JoinRefused => return Err(wrtc_err("room refused the join")),
             other => xmpp.answer(other).await?,
@@ -296,7 +297,12 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
 
     log::info!("session accepted from {local_ip}; opening the bridge channel");
 
-    let (ready_tx, ready_rx) = oneshot::channel();
+    // Discover the live peer over the data channel: broadcast syn, and take the occupant that
+    // answers. A ghost occupant never answers, so it is never picked, and the offer/presence race
+    // is gone. Returns once the channel is open and both ends have the handshake.
+    let peer = discover_peer(&mut xmpp, &dc).await?;
+    log::info!("live peer is {peer}");
+
     let closer = Closer(Arc::new(Notify::new()));
     let close = closer.0.clone();
 
@@ -311,9 +317,16 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
             .first()
             .map(|c| c.payload_type)
             .ok_or_else(|| wrtc_err("VP8 was not negotiated"))?;
+        // Now that the peer is known, ask the bridge for its video.
+        let want = json!({
+            "colibriClass": "ReceiverVideoConstraints",
+            "lastN": -1,
+            "defaultConstraints": {"maxHeight": 2160},
+            "constraints": {format!("{peer}-v0"): {"maxHeight": 2160}},
+        });
+        dc.send_text(&want.to_string()).await.map_err(wrtc_err)?;
         let (link, ctrls) = vp8::start(track, dc.clone(), peer.clone(), ssrc, pt, rtp_rx, closer);
-        tokio::spawn(driver(xmpp, dc, Arc::new(pc), peer, Some(ctrls)).run(close, ready_tx));
-        ready_rx.await.map_err(|_| Error::Closed)?;
+        tokio::spawn(driver(xmpp, dc, Arc::new(pc), peer, Some(ctrls)).run(close));
         return Ok(Box::new(link));
     }
 
@@ -323,8 +336,7 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
     let mut d = driver(xmpp, dc.clone(), Arc::new(pc), peer.clone(), None);
     d.msg_tx = Some(msg_tx);
     d.acked_tx = Some(acked_tx);
-    tokio::spawn(d.run(close, ready_tx));
-    ready_rx.await.map_err(|_| Error::Closed)?;
+    tokio::spawn(d.run(close));
     Ok(Box::new(JitsiLink {
         dc,
         peer,
@@ -333,6 +345,52 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
         rx: AsyncMutex::new(msg_rx),
         closer,
     }))
+}
+
+/// Discovers the live peer over the open data channel: broadcast `syn` until an occupant answers
+/// `ack` (only a live endpoint does), acking any `syn` we receive so the peer discovers us too.
+/// Keeps XMPP alive meanwhile. Returns the peer's occupant id.
+async fn discover_peer(xmpp: &mut Xmpp, dc: &Arc<dyn DataChannel>) -> Result<String> {
+    let mut open = false;
+    let mut syn = interval(SYN_EVERY);
+    let mut ping = interval(PING_EVERY);
+    let mut heard = Instant::now();
+    loop {
+        tokio::select! {
+            event = dc.poll() => match event {
+                Some(DataChannelEvent::OnOpen) => open = true,
+                Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data) {
+                    Some((from, Payload::Syn)) => {
+                        let ack = envelope(&from, json!({"t": "ack"}));
+                        dc.send_text(&ack).await.map_err(wrtc_err)?;
+                    }
+                    Some((from, Payload::Ack)) => return Ok(from),
+                    _ => {}
+                },
+                Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
+                    return Err(Error::Closed);
+                }
+                _ => {}
+            },
+            _ = syn.tick(), if open => {
+                dc.send_text(&envelope("", json!({"t": "syn"}))).await.map_err(wrtc_err)?;
+            }
+            _ = ping.tick() => {
+                if heard.elapsed() > SIGNALING_DEAD {
+                    return Err(wrtc_err("signaling went silent before the peer appeared"));
+                }
+                let domain = xmpp.domain.clone();
+                xmpp.iq("get", &domain, "<ping xmlns='urn:xmpp:ping'/>").await?;
+            }
+            frame = xmpp.recv() => {
+                heard = Instant::now();
+                match parse(&frame?) {
+                    Event::Terminated { .. } => return Err(Error::Closed),
+                    other => xmpp.answer(other).await?,
+                }
+            }
+        }
+    }
 }
 
 /// A driver for one room, in either data mode. `vp8` present means bulk rides the VP8 track and the
@@ -350,7 +408,6 @@ fn driver(
         dc,
         pc,
         peer,
-        video: vp8.is_some(),
         vp8,
         msg_tx: None,
         acked_tx: None,
@@ -425,8 +482,6 @@ struct Driver {
     dc: Arc<dyn DataChannel>,
     pc: Arc<dyn PeerConnection>,
     peer: String,
-    /// Whether to ask the bridge for the peer's video.
-    video: bool,
     /// Present in VP8 mode: route the DataChannel's control (acks, needs, retransmits) to the plane.
     vp8: Option<vp8::Ctrls>,
     /// Set in DataChannel mode: where received data and the peer's byte-acks go.
@@ -438,21 +493,19 @@ struct Driver {
 }
 
 impl Driver {
-    async fn run(mut self, close: Arc<Notify>, ready: oneshot::Sender<()>) {
+    async fn run(mut self, close: Arc<Notify>) {
         tokio::select! {
             _ = close.notified() => log::info!("link closed locally"),
-            r = self.drive(ready) => log::info!("link ended: {:?}", r.err()),
+            r = self.drive() => log::info!("link ended: {:?}", r.err()),
         }
         let _ = self.dc.close().await;
         let _ = self.pc.close().await;
         self.xmpp.leave().await;
     }
 
-    /// Runs until anything makes the link unusable.
-    async fn drive(&mut self, ready: oneshot::Sender<()>) -> Result<()> {
-        let mut ready = Some(ready);
-        let mut open = false;
-        let mut syn = interval(SYN_EVERY);
+    /// Runs until anything makes the link unusable. The peer is already discovered and the channel
+    /// open; this only pumps data, acks, and the signaling keepalive.
+    async fn drive(&mut self) -> Result<()> {
         let mut ping = interval(PING_EVERY);
         let mut ack_soon = interval(ACK_SOON);
         let mut ack_idle = interval(ACK_IDLE);
@@ -461,26 +514,13 @@ impl Driver {
         loop {
             tokio::select! {
                 event = dc.poll() => match event {
-                    Some(DataChannelEvent::OnOpen) => {
-                        log::info!("channel open; greeting the peer");
-                        open = true;
-                        if self.video {
-                            // Without constraints the bridge forwards no video to us.
-                            let want = json!({
-                                "colibriClass": "ReceiverVideoConstraints",
-                                "lastN": -1,
-                                "defaultConstraints": {"maxHeight": 2160},
-                                "constraints": {format!("{}-v0", self.peer): {"maxHeight": 2160}},
-                            });
-                            self.dc.send_text(&want.to_string()).await.map_err(wrtc_err)?;
+                    Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data) {
+                        // A peer still finishing its own discovery; ack so it completes.
+                        Some((from, Payload::Syn)) => {
+                            let ack = envelope(&from, json!({"t": "ack"}));
+                            self.dc.send_text(&ack).await.map_err(wrtc_err)?;
                         }
-                    }
-                    Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data, &self.peer) {
-                        Some(Payload::Syn) => self.say("ack").await?,
-                        Some(Payload::Ack) => if let Some(r) = ready.take() {
-                            let _ = r.send(());
-                        },
-                        Some(Payload::Acked(bytes)) => {
+                        Some((from, Payload::Acked(bytes))) if from == self.peer => {
                             if let Some(tx) = &self.acked_tx {
                                 tx.send_if_modified(|a| {
                                     let newer = bytes > *a;
@@ -489,7 +529,7 @@ impl Driver {
                                 });
                             }
                         }
-                        Some(Payload::Data(n, data)) => {
+                        Some((from, Payload::Data(n, data))) if from == self.peer => {
                             let Some(msg_tx) = self.msg_tx.clone() else {
                                 continue; // not in DataChannel mode
                             };
@@ -507,11 +547,14 @@ impl Driver {
                                 self.ack_bytes().await?;
                             }
                         }
+                        // A leftover ack from discovery, or a message from a non-peer occupant.
+                        Some(_) => {}
                         // In VP8 mode the DataChannel carries only control; route it to the plane.
                         None => if let Some(ctrls) = &self.vp8 {
                             match vp8::unwrap_ctrl(&m.data, &self.peer) {
-                                Some(vp8::Ctrl::Rx(seq, data)) => {
-                                    let _ = ctrls.to_receiver.send((seq, data));
+                                // The sender's high-water mark and retransmits go to the receiver.
+                                Some(c @ (vp8::Ctrl::Rx(..) | vp8::Ctrl::High(_))) => {
+                                    let _ = ctrls.to_receiver.send(c);
                                 }
                                 Some(c) => {
                                     let _ = ctrls.to_sender.send(c);
@@ -525,9 +568,8 @@ impl Driver {
                     }
                     _ => {}
                 },
-                _ = syn.tick(), if open && ready.is_some() => self.say("syn").await?,
                 _ = ack_soon.tick(), if self.received > self.acked_up_to => self.ack_bytes().await?,
-                _ = ack_idle.tick(), if ready.is_none() && self.msg_tx.is_some() => self.ack_bytes().await?,
+                _ = ack_idle.tick(), if self.msg_tx.is_some() => self.ack_bytes().await?,
                 _ = ping.tick() => {
                     if heard.elapsed() > SIGNALING_DEAD {
                         return Err(wrtc_err("signaling went silent"));
@@ -545,11 +587,6 @@ impl Driver {
                 }
             }
         }
-    }
-
-    async fn say(&self, what: &str) -> Result<()> {
-        let text = envelope(&self.peer, json!({ "t": what }));
-        self.dc.send_text(&text).await.map_err(wrtc_err)
     }
 
     /// Cumulative ack of the payload bytes received, which reopens the sender's window.
@@ -576,21 +613,21 @@ fn envelope(to: &str, payload: Value) -> String {
     json!({"colibriClass": "EndpointMessage", "to": to, "msgPayload": payload}).to_string()
 }
 
-/// The payload of an `EndpointMessage` from `peer`; `None` for anything else.
-fn unwrap(raw: &[u8], peer: &str) -> Option<Payload> {
+/// The sender and payload of an `EndpointMessage`; `None` for anything else (including VP8 control,
+/// which the caller re-parses). The caller decides whether the sender is the peer.
+fn unwrap(raw: &[u8]) -> Option<(String, Payload)> {
     let v: Value = serde_json::from_slice(raw).ok()?;
-    if v["colibriClass"] != "EndpointMessage" || v["from"] != peer {
+    if v["colibriClass"] != "EndpointMessage" {
         return None;
     }
+    let from = v["from"].as_str()?.to_string();
     let p = &v["msgPayload"];
-    match p["t"].as_str() {
-        Some("syn") => Some(Payload::Syn),
-        Some("ack") => Some(p["a"].as_u64().map_or(Payload::Ack, Payload::Acked)),
-        _ => Some(Payload::Data(
-            p["n"].as_u64()?,
-            B64.decode(p["d"].as_str()?).ok()?,
-        )),
-    }
+    let payload = match p["t"].as_str() {
+        Some("syn") => Payload::Syn,
+        Some("ack") => p["a"].as_u64().map_or(Payload::Ack, Payload::Acked),
+        _ => Payload::Data(p["n"].as_u64()?, B64.decode(p["d"].as_str()?).ok()?),
+    };
+    Some((from, payload))
 }
 
 // ---- XMPP ----
@@ -650,6 +687,11 @@ impl Xmpp {
         } else {
             String::new()
         };
+        // A natural display name in the participant list; the resource stays a random id, as Jitsi's
+        // own web client does.
+        let name = j.name.as_deref().map_or(String::new(), |n| {
+            format!("<nick xmlns='http://jabber.org/protocol/nick'>{}</nick>", esc(n))
+        });
         let room = format!("{}@{}", j.room, j.muc);
         let ask = format!(
             "<conference xmlns='http://jitsi.org/protocol/focus' room='{}' machine-uid='{:032x}'/>",
@@ -671,7 +713,7 @@ impl Xmpp {
         self.occupant = format!("{room}/{nick}");
         self.send(format!(
             "<presence xmlns='jabber:client' to='{}'>\
-             <x xmlns='http://jabber.org/protocol/muc'/>{media}</presence>",
+             <x xmlns='http://jabber.org/protocol/muc'/>{media}{name}</presence>",
             esc(&self.occupant)
         ))
         .await
@@ -1191,19 +1233,16 @@ mod tests {
         let relayed = v.to_string();
         assert!(relayed.len() <= SFU_MAX_MESSAGE);
         assert_eq!(
-            unwrap(relayed.as_bytes(), "11223344"),
-            Some(Payload::Data(u64::MAX, batch))
+            unwrap(relayed.as_bytes()),
+            Some(("11223344".into(), Payload::Data(u64::MAX, batch)))
         );
-        assert_eq!(unwrap(relayed.as_bytes(), "someone"), None);
         let acked = |p: &str| {
             let v = format!(r#"{{"colibriClass":"EndpointMessage","from":"x","msgPayload":{p}}}"#);
-            unwrap(v.as_bytes(), "x")
+            unwrap(v.as_bytes()).map(|(_, p)| p)
         };
         assert_eq!(acked(r#"{"t":"ack"}"#), Some(Payload::Ack));
         assert_eq!(acked(r#"{"t":"ack","a":42}"#), Some(Payload::Acked(42)));
-        assert_eq!(
-            unwrap(br#"{"colibriClass":"ServerHello"}"#, "11223344"),
-            None
-        );
+        assert_eq!(acked(r#"{"t":"syn"}"#), Some(Payload::Syn));
+        assert_eq!(unwrap(br#"{"colibriClass":"ServerHello"}"#), None);
     }
 }

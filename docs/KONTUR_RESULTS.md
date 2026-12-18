@@ -126,11 +126,45 @@ Findings:
   still MTU-safe) and batching the pacing sleeps (a sub-ms `tokio::sleep` rounds up to ~1 ms, which
   had capped the packet rate). Past ~21 Mbit/s would need parallel tracks or a webrtc-driver change
   — not worth it for a tunnel, and the 100 Mbit/s hard cap stands regardless.
-- **Not yet measured: a genuinely lossy (cellular) path** — the real Kontur use case. There the
-  repair leg is the risk the review flagged (retransmit volume funnels through the ~5.5 Mbit/s
-  DataChannel). The pacing cap bounds it, and the plane logs repair bytes and gaps so loss can be
-  read live; if a real path shows loss high enough to saturate the repair leg, cap `KONTUR_VP8_BPS`
-  lower or add in-band (video-side) repair. Prove the simple scheme on a real path first.
+## Cellular model: packet loss and unstable RTT
+
+Loss and latency spikes are injected at the sender, per direction, by env knobs (both default off):
+`KONTUR_VP8_LOSS` (forward-path drop rate, %) and `KONTUR_VP8_JITTER` (occasional latency-spike
+ceiling, ms). A dropped packet is still cached, so it takes the exact repair path a real loss would.
+
+The first sweep exposed a hard failure, since fixed:
+
+- **Tail-loss deadlock (fixed).** Below 5% loss the transport *died* — both peers connected, then
+  zero bytes moved. The receiver only saw a gap when a packet was buffered *above* it, so a loss with
+  nothing after it (the mux's request→reply handshake pauses after its first packet) was never
+  detected or repaired. Bulk streaming hid it; the startup handshake did not. Fix: when idle the
+  sender sends its **high-water mark** (`vhigh`) over the reliable DataChannel, so the receiver always
+  sees a missing tail — including a lost first packet. It also unblocks a full window faster.
+- **Repair-storm guard (fixed).** Each gap is now re-requested at most once per 250 ms (> RTT) and
+  capped per retry, so repairs already in flight are not re-sent in a storm that floods the repair
+  leg and starves flow-control acks.
+
+With both fixes, measured live (two anonymous endpoints, one room, 8 MiB each way, **loss applied in
+both directions**):
+
+| loss | bulk up / down | repair volume | integrity |
+|---|---|---|---|
+| 0% | 16.4 / 18.0 Mbit/s | 0 | exact |
+| 5% | 16.5 / 17.6 Mbit/s | ~433 KB (≈5%) | exact |
+
+At 5% bidirectional loss throughput is **within noise of the lossless path**, repair volume tracks
+the loss rate and stays far under the DataChannel's ~5.5 Mbit/s, zero duplicates, byte-exact. Higher
+loss and added RTT jitter not yet swept — that is the next probe for the real ceiling.
 
 DataChannel mode stays the default (`DataMode::DataChannel`); VP8 is opt-in via
 `KonturConfig.mode = DataMode::Vp8` (live test: `KONTUR_MODE=vp8`).
+
+## Camouflage and reused rooms
+
+- **Natural participant names.** Guests join as a random "First Last" from 100 Cyrillic first names ×
+  100 surnames (`names.rs`), set as both the REST display name and the MUC presence nick. A plausible
+  participant list ("Кирилл Ермаков") instead of a conspicuous `user1348234`.
+- **Ghost-occupant races (fixed).** The peer is no longer taken from MUC presence — a ghost left by a
+  crashed session on a reused room is indistinguishable there and races the offer. Instead both ends
+  **discover the live peer over the data channel**: broadcast `syn`, take whoever answers `ack`. A
+  ghost never answers, so it is never picked, and the offer/presence ordering no longer matters.

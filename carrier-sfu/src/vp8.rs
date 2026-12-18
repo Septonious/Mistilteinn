@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rand::RngExt;
 use rtc::rtp;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
@@ -57,8 +58,15 @@ const WINDOW_DEFAULT: u64 = 1024 * 1024;
 /// The receiver acks at least this often so the sender's window rarely closes.
 const ACK_EVERY: u64 = 48 * 1024;
 const ACK_IDLE: Duration = Duration::from_millis(200);
-/// A gap this old (still unfilled) is re-requested over the DataChannel.
+/// How often the receiver looks for gaps to re-request over the DataChannel.
 const NEED_RETRY: Duration = Duration::from_millis(80);
+/// A requested gap is not re-requested until this long passes: comfortably above the real RTT, so a
+/// repair already in flight is not asked for again. Without this the whole missing set is re-sent
+/// every `NEED_RETRY`, flooding the repair leg and starving flow-control acks — throughput collapses
+/// at a few percent loss.
+const REQUEST_BACKOFF: Duration = Duration::from_millis(250);
+/// Most gaps asked for in one retry, to bound the sender's resend burst on the DataChannel.
+const MAX_NEEDS: usize = 200;
 /// When idle, a keyframe this often keeps the bridge forwarding our track.
 const KEEPALIVE: Duration = Duration::from_millis(100);
 /// Target send rate; pacing holds the video just under it so loss and RTT stay flat, and it bounds
@@ -97,6 +105,25 @@ fn window() -> u64 {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|kib| kib * 1024)
         .unwrap_or(WINDOW_DEFAULT)
+}
+
+/// Test-only cellular-path emulation, read from the environment; both default to off.
+/// `KONTUR_VP8_LOSS` is a forward-path drop rate in percent (clamped 0..50): a dropped packet is
+/// still cached, so the receiver detects the gap and repairs it over the DataChannel — exactly the
+/// path a real loss takes. `KONTUR_VP8_JITTER` is a latency-spike ceiling in ms: now and then a
+/// send is held up to that long, modelling an unstable cellular RTT.
+fn loss_frac() -> f64 {
+    std::env::var("KONTUR_VP8_LOSS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(0.0, |pct| (pct / 100.0).clamp(0.0, 0.5))
+}
+
+fn jitter_ms() -> u64 {
+    std::env::var("KONTUR_VP8_JITTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Builds one packet payload: the keyframe prefix, the 64-bit sequence, then the data slice.
@@ -190,11 +217,12 @@ impl Reasm {
         out
     }
 
-    /// Sequences missing before the highest one buffered — the gaps to ask the sender to resend.
-    fn missing(&self) -> Vec<u64> {
-        let Some(&top) = self.buf.keys().next_back() else {
-            return Vec::new();
-        };
+    /// Sequences the sender has sent (up to `high`, exclusive) that are still missing — the gaps to
+    /// ask it to resend. `high` comes from the sender's high-water mark, so a lost tail (nothing
+    /// buffered above it) is caught too, not only gaps between buffered packets.
+    fn missing(&self, high: u64) -> Vec<u64> {
+        let buffered_top = self.buf.keys().next_back().map_or(self.next, |&t| t + 1);
+        let top = buffered_top.max(high);
         (self.next..top)
             .filter(|s| !self.buf.contains_key(s))
             .collect()
@@ -265,6 +293,9 @@ pub enum Ctrl {
     Need(Vec<u64>),
     /// A resent slice: sequence and its data.
     Rx(u64, Vec<u8>),
+    /// The sender's high-water mark: one past the highest sequence it has sent. Lets the receiver
+    /// detect a lost tail — a gap with nothing buffered above it, which `missing` alone cannot see.
+    High(u64),
 }
 
 /// Parses a VP8 control payload (the `msgPayload` of an `EndpointMessage`). `None` if not ours.
@@ -275,6 +306,7 @@ pub fn parse_ctrl(p: &Value) -> Option<Ctrl> {
             p["s"].as_array()?.iter().filter_map(Value::as_u64).collect(),
         )),
         "vrx" => Some(Ctrl::Rx(p["q"].as_u64()?, B64.decode(p["d"].as_str()?).ok()?)),
+        "vhigh" => Some(Ctrl::High(p["h"].as_u64()?)),
         _ => None,
     }
 }
@@ -296,7 +328,7 @@ pub fn unwrap_ctrl(raw: &[u8], peer: &str) -> Option<Ctrl> {
 /// (`Rx`) to the receiver.
 pub struct Ctrls {
     pub to_sender: mpsc::UnboundedSender<Ctrl>,
-    pub to_receiver: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    pub to_receiver: mpsc::UnboundedSender<Ctrl>,
 }
 
 /// Starts the VP8 data plane. `rtp_rx` carries the peer's forwarded RTP (fed by `on_track`);
@@ -315,7 +347,7 @@ pub fn start(
     let (msg_tx, msg_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (acked_tx, acked_rx) = watch::channel(0u64);
     let (sender_tx, sender_rx) = mpsc::unbounded_channel::<Ctrl>();
-    let (receiver_tx, receiver_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let (receiver_tx, receiver_rx) = mpsc::unbounded_channel::<Ctrl>();
 
     tokio::spawn(sender(track, dc.clone(), peer.clone(), ssrc, pt, out_rx, sender_rx, acked_tx));
     tokio::spawn(receiver(dc, peer, msg_tx, rtp_rx, receiver_rx));
@@ -350,6 +382,8 @@ async fn sender(
     acked_tx: watch::Sender<u64>,
 ) {
     let target = target_bps();
+    let loss = loss_frac();
+    let jitter = jitter_ms();
     let mut seq = 0u64;
     let mut rtp_seq = rand::random::<u16>();
     let mut ts = rand::random::<u32>();
@@ -361,7 +395,7 @@ async fn sender(
     let mut sent_bytes = 0u64;
     let started = Instant::now();
 
-    let mut emit = |payload: Vec<u8>, rtp_seq: &mut u16, ts: &mut u32| {
+    let emit = |payload: Vec<u8>, rtp_seq: &mut u16, ts: &mut u32| {
         let pkt = rtp::Packet {
             header: rtp::header::Header {
                 version: 2,
@@ -400,7 +434,7 @@ async fn sender(
                     }
                     log::info!("vp8 sender: repaired {repaired_bytes} bytes over the DataChannel");
                 }
-                Ctrl::Rx(..) => {}
+                Ctrl::Rx(..) | Ctrl::High(_) => {} // the receiver's, never routed here
             }
         }
 
@@ -424,6 +458,9 @@ async fn sender(
                     _ = keepalive.tick() => {
                         let p = emit(pack(KEEPALIVE_SEQ, &[]), &mut rtp_seq, &mut ts);
                         let _ = track.write_rtp_with_extensions(p, &[]).await;
+                        // Idle: tell the receiver our high-water mark so it can spot a lost tail
+                        // (the last packets before this pause) that has nothing buffered above it.
+                        let _ = dc.send_text(&envelope(&peer, json!({"t":"vhigh","h": seq}))).await;
                         continue;
                     }
                 }
@@ -446,10 +483,22 @@ async fn sender(
             cache.remove(&old);
         }
         let pkt = emit(pack(seq, &data), &mut rtp_seq, &mut ts);
-        if track.write_rtp_with_extensions(pkt, &[]).await.is_err() {
+        // Cellular emulation: drop a fraction on the forward path (the receiver repairs from cache).
+        let dropped = loss > 0.0 && rand::rng().random::<f64>() < loss;
+        if !dropped && track.write_rtp_with_extensions(pkt, &[]).await.is_err() {
             return;
         }
         sent_bytes += take as u64;
+        // Cellular emulation: occasional latency spike for an unstable RTT.
+        let spike = if jitter > 0 {
+            let mut rng = rand::rng();
+            (rng.random::<f64>() < 0.05).then(|| rng.random_range(0..=jitter))
+        } else {
+            None
+        };
+        if let Some(ms) = spike {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         if seq % 2000 == 0 && seq > 0 {
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / started.elapsed().as_secs_f64();
             log::info!(
@@ -479,10 +528,12 @@ async fn receiver(
     peer: String,
     msg_tx: mpsc::UnboundedSender<Vec<u8>>,
     mut rtp_rx: mpsc::UnboundedReceiver<rtp::Packet>,
-    mut rx_rx: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+    mut rx_rx: mpsc::UnboundedReceiver<Ctrl>,
 ) {
     let mut reasm = Reasm::new();
     let mut acked = 0u64;
+    let mut high = 0u64; // the sender's high-water mark, from vhigh
+    let mut requested: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut ack_idle = interval(ACK_IDLE);
     let mut need_retry = interval(NEED_RETRY);
 
@@ -496,7 +547,12 @@ async fn receiver(
                 None => return,
             },
             rx = rx_rx.recv() => match rx {
-                Some((seq, data)) => reasm.push(seq, &data),
+                Some(Ctrl::Rx(seq, data)) => reasm.push(seq, &data),
+                Some(Ctrl::High(h)) => {
+                    high = high.max(h);
+                    continue;
+                }
+                Some(_) => continue, // Ack/Need are the sender's, never routed here
                 None => return,
             },
             _ = ack_idle.tick() => {
@@ -507,13 +563,26 @@ async fn receiver(
                 continue;
             }
             _ = need_retry.tick() => {
-                let miss = reasm.missing();
-                if !miss.is_empty() {
+                let now = Instant::now();
+                requested.retain(|s, _| *s >= reasm.next); // filled gaps no longer tracked
+                let miss = reasm.missing(high);
+                // Ask only for gaps not requested within the backoff, so repairs in flight are not
+                // re-sent; cap the burst. This keeps repair traffic well under the DataChannel.
+                let ask: Vec<u64> = miss
+                    .iter()
+                    .copied()
+                    .filter(|s| requested.get(s).is_none_or(|t| now - *t >= REQUEST_BACKOFF))
+                    .take(MAX_NEEDS)
+                    .collect();
+                if !ask.is_empty() {
                     log::info!(
-                        "vp8 receiver: {} gaps, {} accepted, {} dups",
-                        miss.len(), reasm.accepted, reasm.dups
+                        "vp8 receiver: asking {} of {} gaps, {} accepted, {} dups",
+                        ask.len(), miss.len(), reasm.accepted, reasm.dups
                     );
-                    let _ = dc.send_text(&envelope(&peer, json!({"t":"vneed","s":miss}))).await;
+                    for s in &ask {
+                        requested.insert(*s, now);
+                    }
+                    let _ = dc.send_text(&envelope(&peer, json!({"t":"vneed","s":ask}))).await;
                 }
                 continue;
             }
@@ -568,12 +637,21 @@ mod tests {
         let (a, b) = stream.split_at(8);
         // Packet 1 arrives before 0: nothing delivers, the gap is seq 0.
         assert!(r.push(1, b).is_empty());
-        assert_eq!(r.missing(), vec![0]);
+        assert_eq!(r.missing(0), vec![0]);
         // Packet 0 (the retransmit) fills it; the whole batch comes out.
         assert_eq!(r.push(0, a), vec![b"hello world".to_vec()]);
-        assert!(r.missing().is_empty());
+        assert!(r.missing(0).is_empty());
         // A duplicate of an already-delivered sequence is ignored (dedup video vs. retransmit).
         assert!(r.push(0, a).is_empty());
         assert_eq!(r.dups, 1);
+    }
+
+    #[test]
+    fn high_water_mark_catches_a_lost_tail() {
+        let mut r = Reasm::new();
+        // The sender sent seq 0 and 1 but both were lost; nothing is buffered above the gap, so
+        // without the high-water mark the gap is invisible. With high = 2, both show as missing.
+        assert!(r.missing(0).is_empty());
+        assert_eq!(r.missing(2), vec![0, 1]);
     }
 }
