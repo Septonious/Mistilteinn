@@ -22,6 +22,8 @@ use mistilteinn_mux::Session;
 use mistilteinn_router::{select, CarrierDesc, CarrierId, Conditions};
 use mistilteinn_transport::{Error, Link, Result};
 
+pub mod orchestrator;
+
 /// A configured carrier: it reports a [`CarrierDesc`] for the router and can connect to yield a
 /// [`Link`]. `desc` is cheap and may reflect the carrier's latest health.
 #[async_trait]
@@ -248,5 +250,55 @@ mod tests {
         ss.send(b"reply").await.unwrap();
         let mut cs = cs;
         assert_eq!(cs.recv().await.unwrap(), b"reply");
+    }
+
+    // Restoration (§17.9): a session forced onto a less-preferred carrier (id2) migrates UP to the
+    // preferred carrier (id1) once it is reachable, via Orchestrator::try_restore — the open stream
+    // survives the move, both ends converging on id1.
+    #[tokio::test]
+    async fn restoration_migrates_up_to_preferred() {
+        use crate::orchestrator::Orchestrator;
+        use mistilteinn_mux::{Role, Session};
+
+        // The session starts on the less-preferred carrier id2 (a plain loopback pair).
+        let (la, lb) = loopback::pair();
+        let root = [7u8; 32];
+        let client = Arc::new(Session::new(la, root, Role::Client));
+        let server = Arc::new(Session::new(lb, root, Role::Server));
+
+        let app = client.open_stream().await.unwrap();
+        app.send(b"on jitsi").await.unwrap();
+        let mut app_srv = server.accept_stream().await.unwrap();
+        assert_eq!(app_srv.recv().await.unwrap(), b"on jitsi");
+
+        // Preferred Kontur (id1, tier 0, now reachable/paired) + the current Jitsi (id2, tier 1).
+        let (k_client, k_server) = paired(1, 0);
+        let client_mgr = Arc::new(Manager::new(vec![
+            k_client,
+            mock(2, CarrierScope::Domestic, 1, false),
+        ]));
+        let server_mgr = Arc::new(Manager::new(vec![
+            k_server,
+            mock(2, CarrierScope::Domestic, 1, false),
+        ]));
+
+        let mut c_orch = Orchestrator::new(client_mgr, client.clone(), CarrierId(2));
+        let mut s_orch = Orchestrator::new(server_mgr, server.clone(), CarrierId(2));
+
+        let h = conds(NetworkState::Healthy);
+        let srv = tokio::spawn(async move {
+            let id = s_orch.try_restore(h).await;
+            (s_orch, id)
+        });
+        let c_id = c_orch.try_restore(h).await;
+        let (_s_orch, s_id) = srv.await.unwrap();
+
+        assert_eq!(c_id, Some(CarrierId(1))); // migrated up to the preferred carrier
+        assert_eq!(s_id, Some(CarrierId(1)));
+        assert_eq!(c_orch.active(), CarrierId(1));
+
+        // The same app stream keeps working on the restored carrier.
+        app.send(b"on kontur").await.unwrap();
+        assert_eq!(app_srv.recv().await.unwrap(), b"on kontur");
     }
 }
