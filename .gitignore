@@ -13,3 +13,5 @@ worker/profiles/
 
 # Local credentials and domains (never commit)
 /env
+env.txt
+env.*

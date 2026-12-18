@@ -2,8 +2,10 @@
 
 // Kontur provisioning worker (spec §10). A long-running child of the Mistilteinn server: one
 // authenticated headless-Chromium context per account, spaces discovered dynamically after login,
-// and one meeting room provisioned per space. It hands out stable room URLs on request and never
-// joins the data path (the native endpoints carry traffic).
+// and one stable room URL derived per space. It hands out those URLs on request and never joins the
+// data path (the native endpoints carry traffic). Rooms are not created through the UI: a Kontur
+// short is a free-form path that resolves anonymously, so the URL is derived deterministically and
+// reused forever — the worker never breeds a new room.
 //
 // Accounts come from KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD (N = 1, 2, …), or the single pair
 // KONTUR_EMAIL + KONTUR_PASSWORD. No space is configured: each account's spaces are read from the
@@ -12,7 +14,7 @@
 // Control protocol: newline-delimited JSON on stdin/stdout (stdout is protocol only; all logs go to
 // stderr). Requests carry an id, echoed in the reply:
 //   {"cmd":"list"}                      -> {id, ok, rooms:[{account, space, url, dead}]}
-//   {"cmd":"provision","space":"X"}     -> {id, ok, room}      (cached room, or a fresh one)
+//   {"cmd":"provision","space":"X"}     -> {id, ok, room}      (the space's stable room)
 //   {"cmd":"recycle","space":"X"}       -> {id, ok}            (next provision replaces it)
 //   {"cmd":"status"}                    -> same as list
 //   {"cmd":"shutdown"}                  -> {id, ok}
@@ -20,6 +22,7 @@
 
 const { chromium } = require('playwright');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { RoomCache } = require('./roomcache.cjs');
 
 process.umask(0o077);
@@ -127,33 +130,24 @@ async function discoverSpaces(page) {
     return [...new Set(hosts.filter(isSpaceHost))];
 }
 
-// Create one room in `space` and return its URL. Opens a dedicated page and closes it after, so no
-// idle tab is left open and sibling spaces are untouched.
-async function createRoom(context, space) {
-    log('Creating a room in a space');
-    const page = await context.newPage();
-    try {
-        await page.goto('https://' + space, { waitUntil: 'domcontentloaded', timeout: TIMEOUT });
-        await waitFor(context, async p => p === page && (await pageState(p)) === 'space');
-        await page.getByText('Start quick call', { exact: true }).click({ timeout: TIMEOUT });
-        const { state } = await waitFor(context, async p => {
-            const u = urlOf(p);
-            if (u?.host !== space || !/^\/[a-zA-Z0-9_-]{3,64}\/?$/.test(u.pathname)) return false;
-            return await visible(p, 'Join the conference') ? u.origin + u.pathname : false;
-        });
-        log('Room link ready');
-        return state;
-    } finally {
-        await page.close().catch(() => {});
-    }
+// The one stable room per space: a deterministic short that is a pure function of the space host, so
+// every restart reuses the same room instead of breeding a new one. A Kontur room short is just a
+// free-form path — `GET /api/rooms/{short}` resolves any name anonymously, and the 40-minute cap
+// ends a meeting, not the room — so no UI creation is needed; the worker only logs in to discover
+// the spaces. The hash keeps the name from being trivially guessable by a passer-by on the space.
+function roomUrl(space, i = 0) {
+    // i === 0 keeps the historic single-room short; i > 0 derives further stable rooms in the same
+    // space (same free-form-path trick), for driving several tunnels per account.
+    const tag = i ? space + '#' + i : space;
+    const short = 'mt1' + crypto.createHash('sha256').update(tag).digest('hex').slice(0, 12);
+    return 'https://' + space + '/' + short;
 }
 
-async function provision(ctx, space) {
+function provision(ctx, space) {
     const decision = ctx.cache.decide(space);
     if (decision.action === 'reuse') return decision.url;
-    const context = ctx.spaces.get(space);
-    if (!context) throw new Error('Unknown space');
-    const url = await createRoom(context, space);
+    if (!ctx.spaces.has(space)) throw new Error('Unknown space');
+    const url = roomUrl(space);
     ctx.cache.set(space, url);
     return url;
 }
@@ -161,7 +155,7 @@ async function provision(ctx, space) {
 async function handle(ctx, msg) {
     switch (msg.cmd) {
         case 'provision':
-            return { id: msg.id, ok: true, room: await provision(ctx, msg.space) };
+            return { id: msg.id, ok: true, room: provision(ctx, msg.space) };
         case 'recycle':
             // The server reported this room reliably dead: a replacement is made on next provision.
             ctx.cache.markDead(msg.space);
@@ -198,11 +192,7 @@ async function main() {
         for (const space of found) {
             spaces.set(space, context);
             account.set(space, acc.label);
-            try {
-                cache.set(space, await createRoom(context, space));
-            } catch (e) {
-                log(acc.label + ': a space failed to provision (' + e.name + ')');
-            }
+            cache.set(space, roomUrl(space));
         }
     }
     if (!spaces.size) throw new Error('No spaces discovered');
@@ -230,10 +220,15 @@ async function main() {
     }
 }
 
-main().catch(error => {
-    log('FATAL (' + error.name + ')');
-    if (error.name === 'Error' &&
-        /^(No accounts|No spaces|Unknown space|Expected page|Unexpected login)/.test(error.message))
-        log(error.message);
-    process.exitCode = 1;
-});
+// Reused by fleet.cjs (the multi-room provisioning one-shot); only the daemon runs main().
+module.exports = { accounts, login, discoverSpaces, roomUrl, PROFILE_ROOT, log };
+
+if (require.main === module) {
+    main().catch(error => {
+        log('FATAL (' + error.name + ')');
+        if (error.name === 'Error' &&
+            /^(No accounts|No spaces|Unknown space|Expected page|Unexpected login)/.test(error.message))
+            log(error.message);
+        process.exitCode = 1;
+    });
+}

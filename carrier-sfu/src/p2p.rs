@@ -24,7 +24,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
 use mistilteinn_transport::{Caps, Error, Result};
+use rtc::rtp;
 use webrtc::data_channel::DataChannel;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
     RTCConfigurationBuilder, RTCIceConnectionState, RTCIceGatheringState, RTCIceServer,
@@ -58,6 +60,8 @@ pub(crate) fn wrtc_err<E: std::fmt::Display>(e: E) -> Error {
 pub(crate) struct ConnHandler {
     pub(crate) gathered: Arc<Notify>,
     pub(crate) dc_tx: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
+    /// Set in VP8 mode: where the peer's forwarded RTP packets go (the data plane's receiver).
+    pub(crate) rtp_tx: Option<mpsc::UnboundedSender<rtp::Packet>>,
 }
 
 #[async_trait]
@@ -73,13 +77,28 @@ impl PeerConnectionEventHandler for ConnHandler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         log::info!("peer connection {state:?}");
     }
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        log::info!("remote track opened");
+        let Some(rtp_tx) = self.rtp_tx.clone() else {
+            return; // not in VP8 mode (p2p / DataChannel)
+        };
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(p) = event {
+                    if rtp_tx.send(p).is_err() {
+                        return; // the plane's receiver went away
+                    }
+                }
+            }
+        });
+    }
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
         log::info!("data channel announced by the remote");
         let _ = self.dc_tx.send(dc);
     }
 }
 
-fn configuration(ice_servers: &[String]) -> RTCConfiguration {
+pub(crate) fn configuration(ice_servers: &[String]) -> RTCConfiguration {
     let builder = RTCConfigurationBuilder::new();
     if ice_servers.is_empty() {
         builder.build()
@@ -110,6 +129,7 @@ pub async fn connect(
     let handler = Arc::new(ConnHandler {
         gathered: gathered.clone(),
         dc_tx,
+        rtp_tx: None,
     });
     let pc = PeerConnectionBuilder::new()
         .with_configuration(configuration(ice_servers))

@@ -32,7 +32,10 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::PeerConnection;
 
 pub mod jitsi;
+pub mod kontur;
+pub mod names;
 pub mod p2p;
+pub mod vp8;
 
 /// The SFU relay message cap. A Jitsi `EndpointMessage` and this webrtc build's DataChannel receive
 /// path both top out at 16 KiB, so the mux must keep each coalesced batch within it.
