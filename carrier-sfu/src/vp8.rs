@@ -305,9 +305,16 @@ pub fn parse_ctrl(p: &Value) -> Option<Ctrl> {
     match p["t"].as_str()? {
         "vack" => Some(Ctrl::Ack(p["a"].as_u64()?)),
         "vneed" => Some(Ctrl::Need(
-            p["s"].as_array()?.iter().filter_map(Value::as_u64).collect(),
+            p["s"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_u64)
+                .collect(),
         )),
-        "vrx" => Some(Ctrl::Rx(p["q"].as_u64()?, B64.decode(p["d"].as_str()?).ok()?)),
+        "vrx" => Some(Ctrl::Rx(
+            p["q"].as_u64()?,
+            B64.decode(p["d"].as_str()?).ok()?,
+        )),
         "vhigh" => Some(Ctrl::High(p["h"].as_u64()?)),
         _ => None,
     }
@@ -336,7 +343,7 @@ pub struct Ctrls {
 /// Starts the VP8 data plane. `rtp_rx` carries the peer's forwarded RTP (fed by `on_track`);
 /// `closer` is owned by the returned link so dropping it tears the room down. Returns the link and
 /// the [`Ctrls`] the driver routes DataChannel control into. The tasks run until their inlets close.
-pub fn start(
+pub(crate) fn start(
     track: Arc<TrackLocalStaticRTP>,
     dc: Arc<dyn DataChannel>,
     peer: String,
@@ -351,7 +358,16 @@ pub fn start(
     let (sender_tx, sender_rx) = mpsc::unbounded_channel::<Ctrl>();
     let (receiver_tx, receiver_rx) = mpsc::unbounded_channel::<Ctrl>();
 
-    tokio::spawn(sender(track, dc.clone(), peer.clone(), ssrc, pt, out_rx, sender_rx, acked_tx));
+    tokio::spawn(sender(
+        track,
+        dc.clone(),
+        peer.clone(),
+        ssrc,
+        pt,
+        out_rx,
+        sender_rx,
+        acked_tx,
+    ));
     tokio::spawn(receiver(dc, peer, msg_tx, rtp_rx, receiver_rx));
 
     (
@@ -513,7 +529,7 @@ async fn sender(
         if let Some(ms) = spike {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
-        if seq % 2000 == 0 && seq > 0 {
+        if seq > 0 && seq.is_multiple_of(2000) {
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / started.elapsed().as_secs_f64();
             log::info!(
                 "vp8 sender: {seq} packets, {mbps:.1} Mbit/s sent, {repaired_bytes} repair bytes"
@@ -608,7 +624,9 @@ async fn receiver(
         }
         if reasm.delivered - acked >= ACK_EVERY {
             acked = reasm.delivered;
-            let _ = dc.send_text(&envelope(&peer, json!({"t":"vack","a":acked}))).await;
+            let _ = dc
+                .send_text(&envelope(&peer, json!({"t":"vack","a":acked})))
+                .await;
         }
     }
 }
@@ -629,7 +647,10 @@ mod tests {
         assert_eq!(unpack(&rewritten).unwrap().0, 0x0102030405060708);
         assert!(unpack(b"not a vp8 packet").is_none());
         // A keyframe payload with no data after the sequence parses as an empty slice.
-        assert_eq!(unpack(&pack(KEEPALIVE_SEQ, &[])).unwrap(), (KEEPALIVE_SEQ, &[][..]));
+        assert_eq!(
+            unpack(&pack(KEEPALIVE_SEQ, &[])).unwrap(),
+            (KEEPALIVE_SEQ, &[][..])
+        );
     }
 
     #[test]
@@ -662,7 +683,7 @@ mod tests {
 
     #[test]
     fn high_water_mark_catches_a_lost_tail() {
-        let mut r = Reasm::new();
+        let r = Reasm::new();
         // The sender sent seq 0 and 1 but both were lost; nothing is buffered above the gap, so
         // without the high-water mark the gap is invisible. With high = 2, both show as missing.
         assert!(r.missing(0).is_empty());

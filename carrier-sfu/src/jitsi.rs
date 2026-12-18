@@ -690,7 +690,10 @@ impl Xmpp {
         // A natural display name in the participant list; the resource stays a random id, as Jitsi's
         // own web client does.
         let name = j.name.as_deref().map_or(String::new(), |n| {
-            format!("<nick xmlns='http://jabber.org/protocol/nick'>{}</nick>", esc(n))
+            format!(
+                "<nick xmlns='http://jabber.org/protocol/nick'>{}</nick>",
+                esc(n)
+            )
         });
         let room = format!("{}@{}", j.room, j.muc);
         let ask = format!(
@@ -1179,7 +1182,10 @@ mod tests {
         // Kontur's JVB pairs the real host candidate with a bogus 127.0.0.1 srflx: take the host one.
         let kontur = "a=candidate:1 1 udp 2130706431 89.169.18.11 10002 typ host\r\n\
                       a=candidate:2 1 udp 1694498815 127.0.0.1 10002 typ srflx raddr 89.169.18.11 rport 10002\r\n";
-        assert_eq!(bridge_addr(kontur), Some("89.169.18.11:10002".parse().unwrap()));
+        assert_eq!(
+            bridge_addr(kontur),
+            Some("89.169.18.11:10002".parse().unwrap())
+        );
     }
 
     #[test]
