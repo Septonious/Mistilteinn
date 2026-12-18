@@ -50,6 +50,10 @@ pub enum CarrierScope {
     Domestic,
     /// A DNS tunnel (MultiDNS): the last-resort channel that survives when only DNS does.
     DnsTunnel,
+    /// A direct peer-to-peer link (WebRTC/ICE), signalled through a native carrier but carrying data
+    /// host-to-host. Open-network only (dropped under a whitelist, like `Foreign`), needs UDP, and is
+    /// the top-priority transport (tier 0) when available.
+    Direct,
 }
 
 /// Overall carrier viability, set by the manager from probes and [`assess_health`].
@@ -111,7 +115,7 @@ fn viable(c: &CarrierDesc, conds: &Conditions) -> bool {
     match conds.state {
         NetworkState::Offline => false,
         NetworkState::DnsOnly => c.scope == CarrierScope::DnsTunnel,
-        NetworkState::Filtered => c.scope != CarrierScope::Foreign,
+        NetworkState::Filtered => !matches!(c.scope, CarrierScope::Foreign | CarrierScope::Direct),
         NetworkState::Healthy => true,
     }
 }
@@ -315,6 +319,32 @@ mod tests {
     #[test]
     fn offline_selects_nothing() {
         assert!(select(conds(NetworkState::Offline, true), &fleet()).is_empty());
+    }
+
+    #[test]
+    fn direct_p2p_is_top_priority_but_open_network_and_udp_only() {
+        use CarrierHealth::Good;
+        use CarrierScope::*;
+        // P2P (Direct, tier 0, needs UDP) ahead of Kontur (Domestic, tier 1).
+        let carriers = vec![
+            desc(1, Direct, 0, true, false, Good),
+            desc(2, Domestic, 1, false, false, Good),
+        ];
+        // Open network with UDP: P2P preferred.
+        assert_eq!(
+            select(conds(NetworkState::Healthy, true), &carriers),
+            vec![CarrierId(1), CarrierId(2)]
+        );
+        // Whitelist area: P2P dropped (like Foreign); the native carrier carries.
+        assert_eq!(
+            select(conds(NetworkState::Filtered, true), &carriers),
+            vec![CarrierId(2)]
+        );
+        // UDP blocked: P2P dropped (needs UDP).
+        assert_eq!(
+            select(conds(NetworkState::Healthy, false), &carriers),
+            vec![CarrierId(2)]
+        );
     }
 
     #[test]

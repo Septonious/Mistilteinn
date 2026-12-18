@@ -18,6 +18,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use mistilteinn_mux::{MuxStream, Session};
 
+pub mod p2p;
+
 /// Max bytes read from TCP per mux message. Kept well under the smallest carrier `max_message`
 /// (the SFU's 16 KiB) so one TCP chunk plus MT/1 overhead always fits one carrier message.
 const CHUNK: usize = 8 * 1024;

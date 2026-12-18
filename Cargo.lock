@@ -1153,6 +1153,8 @@ dependencies = [
 name = "mistilteinn-relay"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "mistilteinn-carrier-sfu",
  "mistilteinn-mux",
  "mistilteinn-transport",
  "tokio",

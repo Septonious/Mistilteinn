@@ -1,16 +1,18 @@
-//! Direct peer-to-peer WebRTC connector: bring up a [`DataChannelLink`] between two hosts with **no
-//! SFU in the middle**.
+//! Direct peer-to-peer WebRTC carrier: bring up a [`DataChannelLink`] between two hosts with **no
+//! SFU in the data path** — the highest-priority transport on an open (non-whitelist) network, where
+//! a direct client↔server path is fastest (router [`Direct`](mistilteinn_router::CarrierScope::Direct)).
 //!
-//! This is NOT a transport. A direct client→server-IP connection is useless and impossible where
-//! only selected ASNs are reachable — the whole point is to ride an allowed SFU's ASN. Mistilteinn
-//! always relays through a legitimate SFU (client → Kontur/Jitsi bridge → server); that join is the
-//! separate, live-only SFU-signaling slice. This module exists only as local scaffolding: it brings
-//! up two in-process `PeerConnection`s over a loopback pair to validate the DataChannel data path
-//! end to end with no external network.
+//! The data path is **direct and never relayed**: ICE uses **STUN only, never TURN**
+//! (the relay crate's `upgrade_to_p2p` rejects TURN URLs), so the chosen candidate pair is host/srflx
+//! (hole-punched) — a `relay` candidate can never form. A native SFU carrier (Kontur/Jitsi) is used
+//! **only to exchange the SDP offer/answer** (the relay crate's `MuxSignaling` rides one session stream),
+//! then the session migrates onto the direct link (§6.4), keeping the SID and open streams; the SFU
+//! carries no P2P data. Symmetric-NAT pairs that cannot hole-punch simply fail the upgrade and stay
+//! on their native carrier — never silently relayed.
 //!
 //! Both peers build a `PeerConnection`, exchange a full (non-trickle) SDP offer/answer over a
 //! pluggable [`Signaling`] channel, and open one reliable/ordered DataChannel. [`TcpSignaling`] is a
-//! minimal rendezvous for two hosts you control (one listens, one dials; SDP is length-prefixed).
+//! minimal rendezvous for two hosts you control; the relay crate's `MuxSignaling` rides the session.
 //!
 //! shortcut: non-trickle ICE (gather fully, then exchange) — simplest and fine between two hosts you
 //! control; add trickle if gathering latency ever matters. shortcut: `TcpSignaling` is a plaintext

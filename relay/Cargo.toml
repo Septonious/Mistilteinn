@@ -7,6 +7,8 @@ rust-version.workspace = true
 [dependencies]
 mistilteinn-mux = { path = "../mux" }
 mistilteinn-transport = { path = "../transport" }
+mistilteinn-carrier-sfu = { path = "../carrier-sfu" }
+async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "net", "io-util"] }
 
 [lints.rust]
