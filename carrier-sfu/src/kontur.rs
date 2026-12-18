@@ -25,7 +25,7 @@ use mistilteinn_manager::Carrier;
 use mistilteinn_router::CarrierDesc;
 use mistilteinn_transport::{Link, Result};
 
-use crate::jitsi::{join_room, Join, JitsiLink};
+use crate::jitsi::{join_room, DataMode, Join, JitsiLink};
 use crate::p2p::wrtc_err;
 
 /// Kontur's STUN servers (from ANet `providers/ktalk.rs`).
@@ -45,6 +45,8 @@ pub struct KonturConfig {
     pub muc: String,
     /// How long `connect` may take, including waiting for the peer to join.
     pub wait: Duration,
+    /// How bulk data crosses the bridge (DataChannel default; VP8 for higher per-room bandwidth).
+    pub mode: DataMode,
 }
 
 impl KonturConfig {
@@ -65,6 +67,7 @@ impl KonturConfig {
             xmpp_domain: "meet.jitsi".to_string(),
             muc: "muc.meet.jitsi".to_string(),
             wait,
+            mode: DataMode::default(),
         })
     }
 }
@@ -98,6 +101,7 @@ pub async fn connect(cfg: &KonturConfig) -> Result<JitsiLink> {
         room: conference_id,
         ice: STUN.iter().map(|s| s.to_string()).collect(),
         wait: cfg.wait,
+        mode: cfg.mode,
     };
     join_room(&join).await
 }

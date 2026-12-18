@@ -35,6 +35,17 @@ use mistilteinn_transport::{Caps, Error, Link, Result};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, RTCSessionDescription};
 
+use rtc::interceptor::Registry;
+use rtc::media::Sample;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_VP8};
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+
 use crate::p2p::{configuration, wrtc_err, ConnHandler};
 use crate::{sfu_caps, SFU_MAX_MESSAGE};
 
@@ -57,7 +68,8 @@ const ACK_SOON: Duration = Duration::from_millis(200);
 const ACK_IDLE: Duration = Duration::from_secs(1);
 const CONFERENCE_RETRY: Duration = Duration::from_millis(500);
 
-const FEATURES: [&str; 11] = [
+const FEATURES: [&str; 12] = [
+    "http://jitsi.org/source-name",
     "http://jabber.org/protocol/disco#info",
     "urn:xmpp:jingle:1",
     "urn:xmpp:jingle:apps:rtp:1",
@@ -86,6 +98,17 @@ pub struct JitsiConfig {
     pub wait: Duration,
 }
 
+/// How batches cross the bridge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataMode {
+    /// `EndpointMessage`s on the bridge's SCTP DataChannel.
+    #[default]
+    DataChannel,
+    /// Bulk inside a VP8 video track, control on the DataChannel. Higher per-room bandwidth, and the
+    /// camouflage of a real video call.
+    Vp8,
+}
+
 /// The SFU-agnostic join target: the WebSocket URL to open, the XMPP domain/MUC the signaling
 /// addresses, the room (MUC) name, and any ICE servers. Both carriers build one of these and hand it
 /// to [`join_room`]; only how they fill it differs (Jitsi from a [`JitsiConfig`], Kontur from its
@@ -104,6 +127,8 @@ pub struct Join {
     pub ice: Vec<String>,
     /// How long [`join_room`] may take, including waiting for the peer to join.
     pub wait: Duration,
+    /// How bulk data crosses the bridge.
+    pub mode: DataMode,
 }
 
 impl JitsiConfig {
@@ -116,6 +141,7 @@ impl JitsiConfig {
             room: self.room.clone(),
             ice: vec![],
             wait: self.wait,
+            mode: DataMode::DataChannel,
         }
     }
 
@@ -185,10 +211,16 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
                 from,
                 sid,
                 offer,
+                video,
             } => {
                 xmpp.ack(&id, &from).await?;
                 // A session only starts with two occupants, whose presence precedes the offer.
                 let peer = peer.ok_or_else(|| wrtc_err("session offered without a peer"))?;
+                let offer = match (j.mode, video) {
+                    (DataMode::DataChannel, _) => offer,
+                    (DataMode::Vp8, Some(video)) => with_video(&offer, &video),
+                    (DataMode::Vp8, None) => return Err(wrtc_err("bridge offered no VP8 video")),
+                };
                 break (peer, from, sid, offer);
             }
             Event::JoinRefused => return Err(wrtc_err("room refused the join")),
@@ -196,22 +228,59 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
         }
     };
 
+    let video = j.mode == DataMode::Vp8;
     let local_ip = route_to_bridge(&offer)?;
     let gathered = Arc::new(Notify::new());
     let (dc_tx, _dc_rx) = mpsc::unbounded_channel();
-    let pc = PeerConnectionBuilder::new()
+    let mut builder = PeerConnectionBuilder::new()
         .with_configuration(configuration(&j.ice))
         .with_handler(Arc::new(ConnHandler {
             gathered: gathered.clone(),
             dc_tx,
         }))
         .with_udp_addrs(vec![format!("{local_ip}:0")])
-        .with_data_channel_send_buffer_limit(SEND_BUFFER)
-        .build()
-        .await
-        .map_err(wrtc_err)?;
+        .with_data_channel_send_buffer_limit(SEND_BUFFER);
+    if video {
+        let mut engine = MediaEngine::default();
+        engine
+            .register_codec(vp8_codec(), RtpCodecKind::Video)
+            .map_err(wrtc_err)?;
+        let registry =
+            register_default_interceptors(Registry::new(), &mut engine).map_err(wrtc_err)?;
+        builder = builder
+            .with_media_engine(engine)
+            .with_interceptor_registry(registry);
+    }
+    let pc = builder.build().await.map_err(wrtc_err)?;
     let offer = RTCSessionDescription::offer(offer).map_err(wrtc_err)?;
     pc.set_remote_description(offer).await.map_err(wrtc_err)?;
+    let track = if video {
+        let ssrc = rand::random::<u32>();
+        let track = Arc::new(
+            TrackLocalStaticSample::new(
+                std::time::Instant::now(),
+                MediaStreamTrack::new(
+                    format!("{nick}-stream"),
+                    format!("{nick}-v0"),
+                    format!("{nick}-v0"),
+                    RtpCodecKind::Video,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(ssrc),
+                            ..Default::default()
+                        },
+                        codec: vp8_codec().rtp_codec,
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .map_err(wrtc_err)?,
+        );
+        let sender = pc.add_track(track.clone()).await.map_err(wrtc_err)?;
+        Some((track, sender, ssrc))
+    } else {
+        None
+    };
     let answer = pc.create_answer(None).await.map_err(wrtc_err)?;
     pc.set_local_description(answer).await.map_err(wrtc_err)?;
     // The bridge does not open the channel itself, so we do; the label is the one Jitsi web uses.
@@ -221,9 +290,20 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
         .map_err(wrtc_err)?;
     gathered.notified().await;
     let local = pc.local_description().await.ok_or(Error::Closed)?;
-    let accept = session_accept(&local.sdp, &sid, &xmpp.jid)
+    let source = format!("{nick}-v0");
+    let accept = session_accept(&local.sdp, &sid, &xmpp.jid, video.then_some(&*source))
         .ok_or_else(|| wrtc_err("incomplete local SDP"))?;
     xmpp.iq("set", &focus, &accept).await?;
+    if let Some((track, sender, ssrc)) = track {
+        let params = sender.get_parameters().await.map_err(wrtc_err)?;
+        let pt = params
+            .rtp_parameters
+            .codecs
+            .first()
+            .map(|c| c.payload_type)
+            .ok_or_else(|| wrtc_err("VP8 was not negotiated"))?;
+        tokio::spawn(keep_video_alive(track, ssrc, pt));
+    }
 
     log::info!("session accepted from {local_ip}; opening the bridge channel");
 
@@ -237,6 +317,7 @@ async fn establish(j: &Join) -> Result<JitsiLink> {
             dc: dc.clone(),
             pc: Arc::new(pc),
             peer: peer.clone(),
+            video,
             msg_tx,
             acked_tx,
             next: 0,
@@ -321,6 +402,8 @@ struct Driver {
     dc: Arc<dyn DataChannel>,
     pc: Arc<dyn PeerConnection>,
     peer: String,
+    /// Whether to ask the bridge for the peer's video.
+    video: bool,
     msg_tx: mpsc::UnboundedSender<Vec<u8>>,
     acked_tx: watch::Sender<u64>,
     next: u64,
@@ -355,6 +438,16 @@ impl Driver {
                     Some(DataChannelEvent::OnOpen) => {
                         log::info!("channel open; greeting the peer");
                         open = true;
+                        if self.video {
+                            // Without constraints the bridge forwards no video to us.
+                            let want = json!({
+                                "colibriClass": "ReceiverVideoConstraints",
+                                "lastN": -1,
+                                "defaultConstraints": {"maxHeight": 2160},
+                                "constraints": {format!("{}-v0", self.peer): {"maxHeight": 2160}},
+                            });
+                            self.dc.send_text(&want.to_string()).await.map_err(wrtc_err)?;
+                        }
                     }
                     Some(DataChannelEvent::OnMessage(m)) => match unwrap(&m.data, &self.peer) {
                         Some(Payload::Syn) => self.say("ack").await?,
@@ -507,6 +600,14 @@ impl Xmpp {
     }
 
     async fn join(&mut self, j: &Join, nick: &str) -> Result<()> {
+        let media = if j.mode == DataMode::Vp8 {
+            format!(
+                "<SourceInfo>{{\"{nick}-v0\":{{\"muted\":false,\"videoType\":\"camera\"}}}}</SourceInfo>\
+                 <videomuted>false</videomuted>"
+            )
+        } else {
+            String::new()
+        };
         let room = format!("{}@{}", j.room, j.muc);
         let ask = format!(
             "<conference xmlns='http://jitsi.org/protocol/focus' room='{}' machine-uid='{:032x}'/>",
@@ -528,7 +629,7 @@ impl Xmpp {
         self.occupant = format!("{room}/{nick}");
         self.send(format!(
             "<presence xmlns='jabber:client' to='{}'>\
-             <x xmlns='http://jabber.org/protocol/muc'/></presence>",
+             <x xmlns='http://jabber.org/protocol/muc'/>{media}</presence>",
             esc(&self.occupant)
         ))
         .await
@@ -635,6 +736,8 @@ enum Event {
         from: String,
         sid: String,
         offer: String,
+        /// The offered VP8 video section, without transport lines.
+        video: Option<String>,
     },
     Terminated {
         id: String,
@@ -711,6 +814,7 @@ fn parse(frame: &str) -> Event {
                         from,
                         sid: jingle.attribute("sid").unwrap_or_default().to_string(),
                         offer,
+                        video: video_section(jingle),
                     },
                     None => Event::Request { id, from },
                 },
@@ -800,8 +904,9 @@ fn route_to_bridge(offer: &str) -> Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
-/// Builds the `session-accept` carrying our transport from the local SDP answer.
-fn session_accept(sdp: &str, sid: &str, jid: &str) -> Option<String> {
+/// Builds the `session-accept` carrying our transport from the local SDP answer. With `video`
+/// (the VP8 source name), adds a `video` content sharing the bundled transport.
+fn session_accept(sdp: &str, sid: &str, jid: &str, video: Option<&str>) -> Option<String> {
     let field = |name: &str| sdp.lines().find_map(|l| l.strip_prefix(name));
     let (hash, digest) = field("a=fingerprint:")?.split_once(' ')?;
     let mut candidates = String::new();
@@ -826,22 +931,146 @@ fn session_accept(sdp: &str, sid: &str, jid: &str) -> Option<String> {
             esc(kind)
         );
     }
+    let transport = |sctp: &str| -> Option<String> {
+        Some(format!(
+            "<transport xmlns='urn:xmpp:jingle:transports:ice-udp:1' ufrag='{}' pwd='{}'>\
+             <rtcp-mux/><fingerprint xmlns='urn:xmpp:jingle:apps:dtls:0' hash='{}' setup='{}'>{}\
+             </fingerprint>{sctp}{candidates}</transport>",
+            esc(field("a=ice-ufrag:")?),
+            esc(field("a=ice-pwd:")?),
+            esc(hash),
+            esc(field("a=setup:")?),
+            esc(digest),
+        ))
+    };
+    let mut contents = String::new();
+    let mut group = String::new();
+    if let Some(name) = video {
+        let pt = sdp.lines().find_map(|l| {
+            let (pt, codec) = l.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            codec.eq_ignore_ascii_case("VP8/90000").then_some(pt)
+        })?;
+        let (ssrc, msid) = sdp.lines().find_map(|l| {
+            let (ssrc, rest) = l.strip_prefix("a=ssrc:")?.split_once(' ')?;
+            Some((ssrc, rest.strip_prefix("msid:")?))
+        })?;
+        contents += &format!(
+            "<content name='video' creator='initiator' senders='both'>\
+             <description xmlns='urn:xmpp:jingle:apps:rtp:1' media='video' ssrc='{ssrc}'>\
+             <payload-type id='{pt}' name='VP8' clockrate='90000'/>\
+             <source xmlns='urn:xmpp:jingle:apps:rtp:ssma:0' ssrc='{ssrc}' name='{}' \
+             videoType='camera'><parameter name='msid' value='{}'/></source><rtcp-mux/>\
+             </description>{}</content>",
+            esc(name),
+            esc(msid),
+            transport("")?,
+        );
+        group = "<group xmlns='urn:xmpp:jingle:apps:grouping:0' semantics='BUNDLE'>\
+                 <content name='video'/><content name='data'/></group>"
+            .to_string();
+    }
+    contents += &format!(
+        "<content name='data' creator='initiator' senders='both'>\
+         <description xmlns='urn:xmpp:jingle:apps:rtp:1' media='application'/>{}</content>",
+        transport(
+            "<sctpmap xmlns='urn:xmpp:jingle:transports:dtls-sctp:1' number='5000' \
+             protocol='webrtc-datachannel' streams='1024'/>"
+        )?,
+    );
     Some(format!(
         "<jingle xmlns='urn:xmpp:jingle:1' action='session-accept' sid='{}' responder='{}'>\
-         <content name='data' creator='initiator' senders='both'>\
-         <description xmlns='urn:xmpp:jingle:apps:rtp:1' media='application'/>\
-         <transport xmlns='urn:xmpp:jingle:transports:ice-udp:1' ufrag='{}' pwd='{}'>\
-         <rtcp-mux/><fingerprint xmlns='urn:xmpp:jingle:apps:dtls:0' hash='{}' setup='{}'>{}</fingerprint>\
-         <sctpmap xmlns='urn:xmpp:jingle:transports:dtls-sctp:1' number='5000' \
-         protocol='webrtc-datachannel' streams='1024'/>{candidates}</transport></content></jingle>",
+         {contents}{group}</jingle>",
         esc(sid),
         esc(jid),
-        esc(field("a=ice-ufrag:")?),
-        esc(field("a=ice-pwd:")?),
-        esc(hash),
-        esc(field("a=setup:")?),
-        esc(digest),
     ))
+}
+
+/// The only video codec we offer; 100 is the payload type Jitsi uses for VP8.
+fn vp8_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_VP8.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 100,
+    }
+}
+
+/// A 16x16 black VP8 keyframe (libvpx), sent so the bridge sees a live video source.
+const VP8_KEYFRAME: [u8; 31] = [
+    0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00, 0x00, 0x47, 0x08, 0x85, 0x85, 0x88,
+    0x85, 0x84, 0x88, 0x02, 0x02, 0x00, 0x0c, 0x0d, 0x60, 0x00, 0xfe, 0xff, 0xab, 0x50, 0x80,
+];
+
+async fn keep_video_alive(track: Arc<TrackLocalStaticSample>, ssrc: u32, pt: u8) {
+    let mut tick = interval(Duration::from_millis(100));
+    loop {
+        tick.tick().await;
+        let sample = Sample {
+            data: bytes::Bytes::from_static(&VP8_KEYFRAME),
+            duration: Duration::from_millis(100),
+            ..Sample::new(std::time::Instant::now())
+        };
+        if let Err(e) = track.write_sample(ssrc, pt, &sample, &[]).await {
+            log::info!("video keepalive stopped: {e}");
+            return;
+        }
+    }
+}
+
+/// The VP8 video section of a `session-initiate`, as SDP lines without transport attributes.
+fn video_section(jingle: Node) -> Option<String> {
+    let content = jingle
+        .children()
+        .find(|c| c.tag_name().name() == "content" && c.attribute("name") == Some("video"))?;
+    let desc = child(content, "description")?;
+    let vp8 = desc.children().find(|p| {
+        p.tag_name().name() == "payload-type"
+            && p.attribute("name")
+                .is_some_and(|n| n.eq_ignore_ascii_case("VP8"))
+    })?;
+    let pt = token(vp8, "id")?;
+    let mut sdp = format!(
+        "m=video 9 UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 0.0.0.0\r\na=mid:video\r\na=sendrecv\r\n\
+         a=rtcp-mux\r\na=rtpmap:{pt} VP8/90000\r\n"
+    );
+    for fb in vp8.children().filter(|c| c.tag_name().name() == "rtcp-fb") {
+        sdp += &format!("a=rtcp-fb:{pt} {}", token(fb, "type")?);
+        if let Some(sub) = token(fb, "subtype") {
+            sdp += &format!(" {sub}");
+        }
+        sdp += "\r\n";
+    }
+    for ext in desc
+        .children()
+        .filter(|c| c.tag_name().name() == "rtp-hdrext")
+    {
+        sdp += &format!("a=extmap:{} {}\r\n", token(ext, "id")?, token(ext, "uri")?);
+    }
+    Some(sdp)
+}
+
+/// Adds the video section to a data-only offer, sharing the data section's bundled transport.
+fn with_video(offer: &str, video: &str) -> String {
+    let transport: String = offer
+        .lines()
+        .filter(|l| {
+            ["a=ice-", "a=fingerprint:", "a=setup:", "a=candidate:"]
+                .iter()
+                .any(|p| l.starts_with(p))
+        })
+        .map(|l| format!("{l}\r\n"))
+        .collect();
+    offer
+        .replacen("a=group:BUNDLE data", "a=group:BUNDLE video data", 1)
+        .replacen(
+            "m=application",
+            &format!("{video}{transport}m=application"),
+            1,
+        )
 }
 
 #[cfg(test)]
@@ -865,6 +1094,7 @@ mod tests {
             from,
             sid,
             offer,
+            ..
         } = parse(INITIATE)
         else {
             panic!("not an offer");
@@ -900,7 +1130,7 @@ mod tests {
     fn answer_becomes_session_accept() {
         let sdp = "v=0\r\na=ice-ufrag:u<1\r\na=ice-pwd:p\r\na=fingerprint:sha-256 CC:DD\r\n\
                    a=setup:active\r\na=candidate:7 1 UDP 5 192.0.2.9 4000 typ host\r\n";
-        let xml = session_accept(sdp, "s1", "me@x/y").unwrap();
+        let xml = session_accept(sdp, "s1", "me@x/y", None).unwrap();
         let doc = Document::parse(&xml).unwrap();
         let get = |name: &str| {
             doc.descendants()
@@ -911,7 +1141,7 @@ mod tests {
         assert_eq!(get("fingerprint").text(), Some("CC:DD"));
         assert_eq!(get("candidate").attribute("protocol"), Some("udp"));
         assert_eq!(get("candidate").attribute("ip"), Some("192.0.2.9"));
-        assert!(session_accept("v=0\r\n", "s", "j").is_none());
+        assert!(session_accept("v=0\r\n", "s", "j", None).is_none());
     }
 
     #[test]

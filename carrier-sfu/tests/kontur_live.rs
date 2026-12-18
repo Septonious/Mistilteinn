@@ -9,6 +9,7 @@
 
 use std::time::{Duration, Instant};
 
+use mistilteinn_carrier_sfu::jitsi::DataMode;
 use mistilteinn_carrier_sfu::kontur::{connect, KonturConfig};
 
 mod common;
@@ -20,7 +21,11 @@ const WAIT: Duration = Duration::from_secs(40);
 async fn two_anonymous_endpoints_relay_one_room() {
     let _ = env_logger::try_init(); // RUST_LOG=info shows how far the join gets
     let url = std::env::var("KONTUR_ROOM_URL").expect("KONTUR_ROOM_URL is not set");
-    let cfg = KonturConfig::from_url(&url, WAIT).expect("valid room URL");
+    let mut cfg = KonturConfig::from_url(&url, WAIT).expect("valid room URL");
+    // KONTUR_MODE=vp8 carries bulk over a VP8 track; default is DataChannel.
+    if std::env::var("KONTUR_MODE").as_deref() == Ok("vp8") {
+        cfg.mode = DataMode::Vp8;
+    }
 
     let start = Instant::now();
     let (client, server) = tokio::join!(connect(&cfg), connect(&cfg));

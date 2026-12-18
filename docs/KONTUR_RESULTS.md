@@ -73,9 +73,26 @@ leaving cleanly, its presence lingers in the MUC for a few seconds, and a new jo
 peer". On a clean room it joins first try; the higher layer can retry. Not worth handling until it
 proves to be a real problem.
 
-## Next — VP8 bulk + DataChannel control (in progress)
+## VP8 bulk + DataChannel control (in progress)
 
-DataChannel-only is proven. Next is the hybrid the Jitsi VP8 investigation pointed to: a VP8 video
-track carries the bulk for higher per-room throughput while the DataChannel carries control
-(`ReceiverVideoConstraints`, handshake, acks/retransmits). Target is *stable* extra bandwidth —
-tuned conservatively to avoid packet loss and RTT spikes, not peak rate.
+The hybrid the Jitsi VP8 investigation pointed to: a VP8 video track carries the bulk for higher
+per-room throughput while the DataChannel carries control (`ReceiverVideoConstraints`, handshake,
+acks/retransmits). Target is *stable* extra bandwidth — tuned conservatively to avoid packet loss
+and RTT spikes, not peak rate. Selected with `KonturConfig.mode = DataMode::Vp8` (restored from the
+Jitsi gate at commit `8297fdf`, adapted to the factored join path).
+
+### Forwarding gate — passed on Kontur
+
+`KONTUR_MODE=vp8` live: both endpoints negotiated the VP8 video next to the DataChannel, announced
+their source to Jicofo, sent a 16×16 keyframe every 100 ms, and asked the bridge for the peer's
+video over the DataChannel. **Both peers' `on_track` received the forwarded RTP** (payload type 100,
+~10 packets/s, matching ssrc) — so Kontur forwards our VP8 exactly as self-hosted Jitsi did, and the
+DataChannel comes up alongside it (control channel for the hybrid is in place). This is the
+feasibility proof; no data rides the VP8 track yet.
+
+### Next: the VP8 data plane
+
+Carry MT/1 chunks inside the VP8 payload (each RTP packet a standalone keyframe so JVB forwards it;
+≤ ~1200 bytes/packet), with an ARQ layer over the lossy/reordering RTP — sequence numbers on the
+video, cumulative acks + retransmit requests on the DataChannel — and conservative pacing. Measure
+per-room throughput and loss/RTT against the DataChannel's ~5.8 Mbit/s before keeping it.
