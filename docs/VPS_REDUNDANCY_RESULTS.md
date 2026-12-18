@@ -73,6 +73,55 @@ proven above.
 
 ---
 
+## Full qualification — real carriers, no injected faults
+
+A clean run (no simulated loss/latency) over the live fleet: 5 Kontur rooms per account across both
+accounts (10 total), then 5 rooms on each Jitsi instance. Every Kontur room is two anonymous
+endpoints relaying 20 round trips + 16 MiB each way, byte-exact.
+
+### Room provisioning changed to a persistent registry
+
+Kontur's space chooser only reliably surfaces *recent* rooms, so deriving/re-discovering a room each
+run was fragile. New `worker/registry.cjs`: on first run the worker generates **one fresh room link
+per discovered space** and writes the set to a gitignored file (`worker/profiles/rooms.json`); those
+links are reused **indefinitely** (a Kontur room never expires — only the 40-minute meeting timer,
+which resets once the room is left with a single participant). The file is the single source of truth
+the server mutates on any change, and the server→client links message is formed from it. A room is
+regenerated for its space only when it is marked dead (the server could not reconnect). `RoomCache`
+stays pure; `registry.cjs` is the I/O + generation shell. 5 unit tests; the old deterministic-short
+reuse is dropped. For this run the registry generated 10 fresh rooms across 5 + 5 distinct spaces
+(verified distinct, else the run aborts).
+
+### Kontur — 10 rooms (5 + 5), VP8, 0 % loss, concurrent
+
+All ten tunnels booted at once (the real multi-tunnel load):
+
+| account | rooms | per-room up / down | RTT median (max) | bytes |
+|---------|-------|--------------------|------------------|-------|
+| account1 | 5 | 10.9–11.1 / 11.1–11.3 Mbit/s | 39–67 ms (40–69 ms) | 5/5 exact |
+| account2 | 5 | 10.7–11.1 / 10.0–11.3 Mbit/s | 43–67 ms (44–68 ms) | 5/5 exact |
+
+**Aggregate ≈ 110 Mbit/s up and ≈ 110 Mbit/s down across the 10 rooms, 10/10 byte-exact, 0 % loss.**
+Concurrent per-room throughput matches isolated expectation — no contention collapse under full load.
+The sequential pass (one room at a time) confirms the per-room ceiling: a tight 11.0 / 11.2 Mbit/s at
+~44 ms median across all 10, 10/10 byte-exact.
+
+### Jitsi — 5 rooms per instance
+
+Both instances were tried under the `standard` layout first, then the failing one under `docker`:
+
+| instance | working layout | rooms joined | per-room | aggregate | note |
+|----------|----------------|--------------|----------|-----------|------|
+| `{jitsi-standard}` | standard | 5/5 (~2.3 s) | ~3.7–3.8 Mbit/s | 18.4 Mbit/s | refuses the docker layout |
+| `{jitsi-docker}` | docker | 5/5 (~1.3 s) | ~5.3 Mbit/s | 24.6 Mbit/s | refuses the standard layout |
+
+Each Jitsi deployment accepts exactly one layout: `{jitsi-standard}` is package-installed (standard),
+`{jitsi-docker}` is docker-jitsi-meet (docker). Under the wrong layout every join is refused
+(`Jitsi refused: close`) — the XMPP domains differ. Today `{jitsi-docker}` was healthy (fast joins,
+~5.3 Mbit/s); the earlier stall (bug #3) was transient.
+
+---
+
 ## Scenarios 4–8 — reliability / redundancy (fault wrapper)
 
 Deterministic, over fault-wrapped carriers driving the real orchestration code. Carrier ids map to the
@@ -156,13 +205,14 @@ closes), so mux's abrupt-failover path — which keys on a `recv` error — neve
 blocked forever. A real carrier errors a pending read when the connection drops; the wrapper now
 mirrors that via a `Notify`. Without this fix the simulation would have masked bug #1 as a hang.
 
-### 3. Jitsi docker deployment degraded during testing (open, environmental)
+### 3. Jitsi docker deployment degraded intermittently (environmental, since recovered)
 
-`{jitsi-docker}` showed ~1.9 s RTT and a bulk download that stalled past 150 s, while
-`{jitsi-standard}` was healthy at ~69 ms with the same carrier code. Not a code defect — likely server
-load or a UDP/TURN-path issue on that host. Recorded because it is a real reliability signal: the
-redundancy layer treats such a carrier as degrading/dead and routes around it (the live failover test
-targets the healthy deployment).
+In the first pass `{jitsi-docker}` showed ~1.9 s RTT and a bulk download that stalled past 150 s,
+while `{jitsi-standard}` was healthy at ~69 ms with the same carrier code. On the later full
+qualification `{jitsi-docker}` was healthy again (~1.3 s joins, ~5.3 Mbit/s across 5 rooms), so the
+stall was transient (server load or a UDP/TURN-path hiccup), not a code defect. Recorded because it
+is exactly the reliability signal the redundancy layer routes around: a carrier that degrades is
+failed over, and recovers into the restoration path when it comes back.
 
 ---
 

@@ -23,7 +23,7 @@
 const { chromium } = require('playwright');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { RoomCache } = require('./roomcache.cjs');
+const registry = require('./registry.cjs');
 
 process.umask(0o077);
 
@@ -147,8 +147,9 @@ function provision(ctx, space) {
     const decision = ctx.cache.decide(space);
     if (decision.action === 'reuse') return decision.url;
     if (!ctx.spaces.has(space)) throw new Error('Unknown space');
-    const url = roomUrl(space);
+    const url = registry.freshRoomUrl(space);
     ctx.cache.set(space, url);
+    registry.save(ctx.file, ctx.cache, ctx.account); // persist the new link
     return url;
 }
 
@@ -157,8 +158,10 @@ async function handle(ctx, msg) {
         case 'provision':
             return { id: msg.id, ok: true, room: provision(ctx, msg.space) };
         case 'recycle':
-            // The server reported this room reliably dead: a replacement is made on next provision.
+            // The server could not reconnect: mark the room dead and persist, so the next provision
+            // generates and caches a replacement for this space.
             ctx.cache.markDead(msg.space);
+            registry.save(ctx.file, ctx.cache, ctx.account);
             return { id: msg.id, ok: true };
         case 'list':
         case 'status':
@@ -175,7 +178,8 @@ async function main() {
     const list = accounts();
     if (!list.length) throw new Error('No accounts: set KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD');
 
-    const cache = new RoomCache();
+    const file = registry.defaultFile();
+    const cache = registry.load(file); // reuse the persisted links; empty on first run
     const spaces = new Map();  // space host -> the context that can provision it
     const account = new Map(); // space host -> account label
     const contexts = [];
@@ -192,12 +196,13 @@ async function main() {
         for (const space of found) {
             spaces.set(space, context);
             account.set(space, acc.label);
-            cache.set(space, roomUrl(space));
         }
     }
     if (!spaces.size) throw new Error('No spaces discovered');
-    const ctx = { cache, spaces, account, stop: false };
-    log('Worker ready: ' + cache.snapshot(account).length + ' rooms');
+    // First run (or a newly discovered space): generate one room per space and persist it.
+    if (registry.ensure(cache, [...spaces.keys()])) registry.save(file, cache, account);
+    const ctx = { cache, spaces, account, file, stop: false };
+    log('Worker ready: ' + cache.snapshot(account).length + ' rooms (' + file + ')');
     reply({ ready: true });
 
     const rl = require('node:readline').createInterface({ input: process.stdin });

@@ -1,39 +1,30 @@
 'use strict';
 
 // One-shot fleet provisioner: logs each configured account in (reusing the daemon's login and space
-// discovery), then hands out KONTUR_ROOMS_PER_ACCOUNT (default 5) stable rooms per account, spread
-// across that account's discovered spaces. Rooms are the same deterministic free-form shorts the
-// worker uses, so "discover vs. create" is just whether the short has been seen before — either way
-// it resolves anonymously. Prints one JSON array of {account, space, url, index} to stdout (protocol
-// only); all logs go to stderr. Does not join the data path.
+// discovery), then returns ONE persistent room per discovered space, from the file-backed registry —
+// generating and caching a fresh link the first time a space is seen, reusing it forever after. This
+// drops the old derive-a-short-each-run reuse (Kontur discovery only reliably shows recent rooms); a
+// room is only ever regenerated when it is marked dead. Prints one JSON array of
+// {account, space, url, dead} to stdout (protocol only); all logs go to stderr. Does not join data.
 //
 //   source ./env && node worker/fleet.cjs   # needs KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD
 //
+// The registry file is KONTUR_ROOMS_FILE (default worker/profiles/rooms.json, gitignored).
 // Only account1 has a persisted profile here; account2's first headless login is unproven and may
 // stall on a challenge. If it does, log that account in once interactively to seed its profile.
 
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { accounts, login, discoverSpaces, roomUrl, PROFILE_ROOT, log } = require('./worker.cjs');
-
-const PER_ACCOUNT = Number(process.env.KONTUR_ROOMS_PER_ACCOUNT || 5);
-
-// n stable rooms for one account, cycling its spaces so each space carries a fair share.
-function roomsFor(account, spaces, n) {
-    const out = [];
-    for (let i = 0; i < n; i++) {
-        const space = spaces[i % spaces.length];
-        const index = Math.floor(i / spaces.length);
-        out.push({ account, space, index, url: roomUrl(space, index) });
-    }
-    return out;
-}
+const { accounts, login, discoverSpaces, PROFILE_ROOT, log } = require('./worker.cjs');
+const registry = require('./registry.cjs');
 
 async function main() {
     const list = accounts();
     if (!list.length) throw new Error('No accounts: set KONTUR_ACC<N>_MAIL + KONTUR_COMMON_PASSWORD');
 
-    const fleet = [];
+    const file = registry.defaultFile();
+    const cache = registry.load(file);
+    const account = new Map(); // space -> account label
     for (const acc of list) {
         const context = await chromium.launchPersistentContext(
             path.join(PROFILE_ROOT, acc.label),
@@ -43,13 +34,15 @@ async function main() {
             const entrance = await login(context, acc.email, acc.password);
             const spaces = await discoverSpaces(entrance);
             if (!spaces.length) throw new Error('No spaces discovered for ' + acc.label);
-            log(acc.label + ': ' + spaces.length + ' spaces -> ' + PER_ACCOUNT + ' rooms');
-            fleet.push(...roomsFor(acc.label, spaces, PER_ACCOUNT));
+            for (const space of spaces) account.set(space, acc.label);
+            registry.ensure(cache, spaces); // generate a room for any space without one
+            log(acc.label + ': ' + spaces.length + ' spaces');
         } finally {
             await context.close().catch(() => {});
         }
     }
-    process.stdout.write(JSON.stringify(fleet) + '\n');
+    registry.save(file, cache, account); // persist newly generated links
+    process.stdout.write(JSON.stringify(cache.snapshot(account)) + '\n');
 }
 
 main().catch(error => {

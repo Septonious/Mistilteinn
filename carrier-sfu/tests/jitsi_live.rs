@@ -97,9 +97,20 @@ async fn multi_room() {
     };
     let per_server = num("JITSI_ROOMS_PER_SERVER", 2);
     let flow_bytes = num("JITSI_FLOW_MIB", 4) * 1024 * 1024;
+    // JITSI_FORCE_LAYOUT=standard|docker overrides the per-deployment layout (default: native —
+    // docker for DOMAIN1, standard for DOMAIN2). Lets the qualification run both deployments under one
+    // layout, then retry a failing one under the other.
+    let force = std::env::var("JITSI_FORCE_LAYOUT").unwrap_or_default();
+    let layout_for = |native: Layout| -> Layout {
+        match force.as_str() {
+            "standard" => JitsiConfig::standard,
+            "docker" => JitsiConfig::docker,
+            _ => native,
+        }
+    };
     let layouts: [(&str, Layout); 2] = [
-        ("JITSI_DOMAIN1", JitsiConfig::docker),
-        ("JITSI_DOMAIN2", JitsiConfig::standard),
+        ("JITSI_DOMAIN1", layout_for(JitsiConfig::docker)),
+        ("JITSI_DOMAIN2", layout_for(JitsiConfig::standard)),
     ];
     let mut rooms = Vec::new();
     for (server, (var, layout)) in layouts.iter().enumerate() {
