@@ -14,7 +14,7 @@
 //! unbounded; upgrade to credit-based flow control (spec §6.3) if that ever matters.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -29,6 +29,7 @@ pub use mistilteinn_transport::{Error, Result};
 
 const WRITE_QUEUE: usize = 256;
 const ACCEPT_QUEUE: usize = 64;
+const MIGRATE_QUEUE: usize = 4;
 
 /// Which side of the session this is (sets the send direction and lane parity).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,10 +55,15 @@ enum StreamItem {
     Fin,
 }
 
+type Migrate = (Arc<dyn Link>, u32); // new link + the epoch to key it under
+
 struct Inner {
     write_tx: mpsc::Sender<WriteReq>,
     streams: Mutex<HashMap<u64, mpsc::UnboundedSender<StreamItem>>>,
     next_lane: AtomicU64,
+    epoch: AtomicU32,
+    migrate_w: mpsc::Sender<Migrate>, // → writer task
+    migrate_r: mpsc::Sender<Migrate>, // → reader task
 }
 
 /// A logical, message-granular stream within a session. `send` queues one record; `recv` yields the
@@ -136,20 +142,30 @@ impl Session {
     /// Builds a session over `link`, keyed by the handshake `root`, on the given side.
     pub fn new(link: Box<dyn Link>, root: Root, role: Role) -> Session {
         let (dir_send, dir_recv) = directions(role);
-        let sealer = Sealer::new(root, 0, dir_send);
-        let opener = Opener::new(root, 0, dir_recv);
         let link: Arc<dyn Link> = Arc::from(link);
 
         let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE);
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
+        let (migrate_w, mw_rx) = mpsc::channel(MIGRATE_QUEUE);
+        let (migrate_r, mr_rx) = mpsc::channel(MIGRATE_QUEUE);
         let inner = Arc::new(Inner {
             write_tx: write_tx.clone(),
             streams: Mutex::new(HashMap::new()),
             next_lane: AtomicU64::new(if role == Role::Client { 1 } else { 2 }),
+            epoch: AtomicU32::new(0),
+            migrate_w,
+            migrate_r,
         });
 
-        let writer = tokio::spawn(writer_loop(sealer, link.clone(), write_rx));
-        let reader = tokio::spawn(reader_loop(opener, link, inner.clone(), accept_tx));
+        let writer = tokio::spawn(writer_loop(root, dir_send, link.clone(), write_rx, mw_rx));
+        let reader = tokio::spawn(reader_loop(
+            root,
+            dir_recv,
+            link,
+            inner.clone(),
+            accept_tx,
+            mr_rx,
+        ));
 
         Session {
             inner,
@@ -214,6 +230,29 @@ impl Session {
     pub async fn accept_stream(&self) -> Option<MuxStream> {
         self.accept_rx.lock().await.recv().await
     }
+
+    /// Moves the session onto a freshly established `link`, advancing the crypto epoch (§3.2) and
+    /// keeping the SID, open streams and their buffers (§6.4). Both endpoints MUST migrate onto the
+    /// two ends of the *same* new link (the server orchestrates this via the control plane). While
+    /// the old link is still up the handover is lossless and in order: the writer drains queued
+    /// records onto the old link and a `MIGRATE` barrier marks it fully delivered, so the peer's
+    /// reader finishes the old link before switching. If the old link has already failed, records in
+    /// flight on it are lost (lossless abrupt-failure replay is the P6 hardening).
+    pub async fn migrate(&self, link: Box<dyn Link>) -> Result<()> {
+        let link: Arc<dyn Link> = Arc::from(link);
+        let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner
+            .migrate_w
+            .send((link.clone(), epoch))
+            .await
+            .map_err(|_| Error::Closed)?;
+        self.inner
+            .migrate_r
+            .send((link, epoch))
+            .await
+            .map_err(|_| Error::Closed)?;
+        Ok(())
+    }
 }
 
 impl Drop for Session {
@@ -223,44 +262,87 @@ impl Drop for Session {
     }
 }
 
-async fn writer_loop(mut sealer: Sealer, link: Arc<dyn Link>, mut rx: mpsc::Receiver<WriteReq>) {
-    // Each coalesced batch is capped at the carrier's max message (0 = unbounded) so it is never
-    // rejected (e.g. JVB's ~16 KiB EndpointMessage). A batch is version(1) + Σ(uvarint len + record).
-    // shortcut: a single record larger than the cap is still sent alone — keep app sends
-    // packet-sized; upgrade: fragment oversized records.
-    let max = match link.caps().max_message {
-        0 => usize::MAX,
-        m => m,
-    };
-    while let Some(first) = rx.recv().await {
-        let mut sealed: Vec<Vec<u8>> = Vec::new();
-        if let Ok(r) = sealer.seal(first.lane, &first.data) {
-            sealed.push(r);
-        }
-        // Opportunistically coalesce anything already queued (spec §3.5).
-        while let Ok(req) = rx.try_recv() {
-            if let Ok(r) = sealer.seal(req.lane, &req.data) {
-                sealed.push(r);
-            }
-        }
-        let mut i = 0;
-        while i < sealed.len() {
-            let start = i;
-            let mut size = 1; // version byte
-            while i < sealed.len() {
-                let add = uvarint_len(sealed[i].len()) + sealed[i].len();
-                if i > start && size + add > max {
-                    break; // always include at least one record per batch
+async fn writer_loop(
+    root: Root,
+    dir: Direction,
+    mut link: Arc<dyn Link>,
+    mut write_rx: mpsc::Receiver<WriteReq>,
+    mut migrate_rx: mpsc::Receiver<Migrate>,
+) {
+    let mut sealer = Sealer::new(root, 0, dir);
+    loop {
+        tokio::select! {
+            biased;
+            // Migration: drain anything queued onto the OLD link, then a MIGRATE barrier tells the
+            // peer the old link is fully delivered, then switch to the new link at the new epoch.
+            Some((new_link, new_epoch)) = migrate_rx.recv() => {
+                let mut drained = Vec::new();
+                while let Ok(req) = write_rx.try_recv() {
+                    drained.push(req);
                 }
-                size += add;
-                i += 1;
+                send_batches(&mut sealer, &link, &drained, max_message(&link)).await;
+                if let Ok(barrier) = sealer.seal(CONTROL_LANE, &control_tlv(tlv::MIGRATE, new_epoch as u64)) {
+                    let _ = link.send(&wire::batch(&[&barrier])).await;
+                }
+                link = new_link;
+                sealer = Sealer::new(root, new_epoch, dir);
             }
-            let refs: Vec<&[u8]> = sealed[start..i].iter().map(|v| v.as_slice()).collect();
-            if link.send(&wire::batch(&refs)).await.is_err() {
-                return;
+            maybe = write_rx.recv() => {
+                let Some(first) = maybe else { return }; // session dropped
+                let mut reqs = vec![first];
+                while let Ok(req) = write_rx.try_recv() {
+                    reqs.push(req); // opportunistically coalesce (spec §3.5)
+                }
+                // A failed send means the link died; keep looping so a migrate can swap it. Records
+                // sent in that window are lost (abrupt-failure replay is the P6 hardening).
+                send_batches(&mut sealer, &link, &reqs, max_message(&link)).await;
             }
         }
     }
+}
+
+fn max_message(link: &Arc<dyn Link>) -> usize {
+    match link.caps().max_message {
+        0 => usize::MAX,
+        m => m,
+    }
+}
+
+/// Seals each request and sends them as one or more coalesced batches, each capped at the carrier's
+/// max message (e.g. JVB's ~16 KiB `EndpointMessage`). A batch is version(1) + Σ(uvarint len +
+/// record). Returns false if the link failed mid-send.
+/// shortcut: a single record larger than the cap is still sent alone — keep app sends packet-sized;
+/// upgrade: fragment oversized records.
+async fn send_batches(
+    sealer: &mut Sealer,
+    link: &Arc<dyn Link>,
+    reqs: &[WriteReq],
+    max: usize,
+) -> bool {
+    let mut sealed: Vec<Vec<u8>> = Vec::with_capacity(reqs.len());
+    for req in reqs {
+        if let Ok(r) = sealer.seal(req.lane, &req.data) {
+            sealed.push(r);
+        }
+    }
+    let mut i = 0;
+    while i < sealed.len() {
+        let start = i;
+        let mut size = 1; // version byte
+        while i < sealed.len() {
+            let add = uvarint_len(sealed[i].len()) + sealed[i].len();
+            if i > start && size + add > max {
+                break; // always include at least one record per batch
+            }
+            size += add;
+            i += 1;
+        }
+        let refs: Vec<&[u8]> = sealed[start..i].iter().map(|v| v.as_slice()).collect();
+        if link.send(&wire::batch(&refs)).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Byte length of `n` as an unsigned LEB128 varint.
@@ -274,27 +356,46 @@ fn uvarint_len(mut n: usize) -> usize {
 }
 
 async fn reader_loop(
-    mut opener: Opener,
-    link: Arc<dyn Link>,
+    root: Root,
+    dir: Direction,
+    mut link: Arc<dyn Link>,
     inner: Arc<Inner>,
     accept_tx: mpsc::Sender<MuxStream>,
+    mut migrate_rx: mpsc::Receiver<Migrate>,
 ) {
+    let mut opener = Opener::new(root, 0, dir);
+    let mut staged: Option<Migrate> = None; // the new link, waiting for the peer's barrier
     loop {
-        let msg = match link.recv().await {
-            Ok(m) => m,
-            Err(_) => break,
+        let current = Arc::clone(&link);
+        let msg = tokio::select! {
+            biased;
+            // Stage our side's new link; we keep reading the old link until the peer's MIGRATE
+            // barrier arrives, so nothing in flight on it is dropped.
+            Some(m) = migrate_rx.recv() => { staged = Some(m); continue; }
+            r = current.recv() => match r {
+                Ok(m) => m,
+                Err(_) => {
+                    // Old link died: switch to the staged link (lossy — see migrate docs), or wait.
+                    match take_or_wait(&mut staged, &mut migrate_rx).await {
+                        Some((nl, ne)) => { link = nl; opener = Opener::new(root, ne, dir); continue; }
+                        None => return, // session dropped
+                    }
+                }
+            },
         };
-        let records = match wire::split_batch(&msg) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let Ok(records) = wire::split_batch(&msg) else {
+            continue;
         };
+        let mut barrier = false;
         for rec in records {
-            let (lane, pt) = match opener.open(rec) {
-                Ok(x) => x,
-                Err(_) => continue, // drop unauthenticated/replayed records
+            let Ok((lane, pt)) = opener.open(rec) else {
+                continue; // drop unauthenticated/replayed records
             };
             if lane == CONTROL_LANE {
-                handle_control(&pt, &inner, &accept_tx).await;
+                if handle_control(&pt, &inner, &accept_tx).await {
+                    barrier = true; // old link fully delivered up to here
+                    break;
+                }
             } else {
                 let tx = inner.streams.lock().unwrap().get(&lane).cloned();
                 if let Some(tx) = tx {
@@ -302,14 +403,43 @@ async fn reader_loop(
                 }
             }
         }
+        if barrier {
+            match take_or_wait(&mut staged, &mut migrate_rx).await {
+                Some((nl, ne)) => {
+                    link = nl;
+                    opener = Opener::new(root, ne, dir);
+                }
+                None => return,
+            }
+        }
     }
 }
 
-async fn handle_control(pt: &[u8], inner: &Arc<Inner>, accept_tx: &mpsc::Sender<MuxStream>) {
+/// The staged migration link if present, else the next one from the channel (`None` = session gone).
+async fn take_or_wait(
+    staged: &mut Option<Migrate>,
+    rx: &mut mpsc::Receiver<Migrate>,
+) -> Option<Migrate> {
+    match staged.take() {
+        Some(m) => Some(m),
+        None => rx.recv().await,
+    }
+}
+
+/// Applies one control payload to the stream table. Returns `true` if it was a MIGRATE barrier, so
+/// the reader switches to the new link.
+async fn handle_control(
+    pt: &[u8],
+    inner: &Arc<Inner>,
+    accept_tx: &mpsc::Sender<MuxStream>,
+) -> bool {
     let Ok(tlvs) = wire::parse_tlvs(pt, |_| true) else {
-        return;
+        return false;
     };
     for t in tlvs {
+        if t.typ == tlv::MIGRATE {
+            return true; // barrier (value = new epoch, for cross-check); caller swaps the link
+        }
         let Ok(bytes) = <[u8; 8]>::try_from(t.value) else {
             continue;
         };
@@ -336,6 +466,7 @@ async fn handle_control(pt: &[u8], inner: &Arc<Inner>, accept_tx: &mpsc::Sender<
             _ => {} // PING/PONG/CREDIT reserved (see wire::tlv); flow control is channel-based
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -482,6 +613,56 @@ mod tests {
         let mut ss = server.accept_stream().await.unwrap();
         for i in 0..100u32 {
             assert_eq!(ss.recv().await.unwrap(), i.to_be_bytes());
+        }
+    }
+
+    // The SID and open streams survive a Link swap (§6.4): after migrating both ends onto a fresh
+    // link (new epoch), the same stream handles keep carrying data both ways.
+    #[tokio::test]
+    async fn migrate_keeps_streams() {
+        let (client, server) = sessions();
+        let cs = client.open_stream().await.unwrap();
+        cs.send(b"before").await.unwrap();
+        let mut ss = server.accept_stream().await.unwrap();
+        assert_eq!(ss.recv().await.unwrap(), b"before");
+
+        let (na, nb) = loopback::pair();
+        client.migrate(na).await.unwrap();
+        server.migrate(nb).await.unwrap();
+
+        cs.send(b"after").await.unwrap(); // same stream, new link/epoch
+        assert_eq!(ss.recv().await.unwrap(), b"after");
+        ss.send(b"reply").await.unwrap();
+        let mut cs = cs;
+        assert_eq!(cs.recv().await.unwrap(), b"reply");
+    }
+
+    // Graceful migration is lossless and ordered: records queued just before the swap are drained
+    // onto the old link ahead of the MIGRATE barrier, so the peer sees every record, in order,
+    // across the old→new link boundary.
+    #[tokio::test]
+    async fn migrate_drains_inflight() {
+        let (client, server) = sessions();
+        let cs = client.open_stream().await.unwrap();
+        cs.send(&0u32.to_be_bytes()).await.unwrap();
+        let mut ss = server.accept_stream().await.unwrap();
+        assert_eq!(ss.recv().await.unwrap(), 0u32.to_be_bytes());
+
+        // Queue a burst, then migrate immediately WITHOUT reading it first.
+        for i in 1..=20u32 {
+            cs.send(&i.to_be_bytes()).await.unwrap();
+        }
+        let (na, nb) = loopback::pair();
+        client.migrate(na).await.unwrap();
+        server.migrate(nb).await.unwrap();
+        cs.send(&21u32.to_be_bytes()).await.unwrap(); // first record on the new link
+
+        for i in 1..=21u32 {
+            assert_eq!(
+                ss.recv().await.unwrap(),
+                i.to_be_bytes(),
+                "record {i} lost or out of order across migrate"
+            );
         }
     }
 }
