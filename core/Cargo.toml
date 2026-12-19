@@ -11,7 +11,7 @@ hkdf = "0.12"
 sha2 = "0.10"
 subtle = "2"
 getrandom = "0.2"
-snow = "0.9"
+snow = { version = "0.9", features = ["risky-raw-split"] }
 
 [lints.rust]
 unsafe_code = "forbid"

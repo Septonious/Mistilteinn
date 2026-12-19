@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
-use mistilteinn_core::handshake::{Initiator, Responder, Root};
+use mistilteinn_core::handshake::{self, Initiator, Psk, Responder, Root};
 use mistilteinn_core::record::{Direction, Opener, Sealer, CONTROL_LANE};
+use mistilteinn_core::session::{Sid, SidLease, Uid};
 use mistilteinn_core::wire::{self, tlv};
 use mistilteinn_transport::Link;
 
@@ -156,6 +157,9 @@ fn open_tlv(lane: u64, interactive: bool) -> Vec<u8> {
 
 /// A multiplexed, encrypted session over one link.
 pub struct Session {
+    uid: Option<Uid>,
+    sid: Sid,
+    _sid_lease: Option<SidLease<'static>>,
     inner: Arc<Inner>,
     accept_rx: AsyncMutex<mpsc::Receiver<MuxStream>>,
     control_rx: AsyncMutex<mpsc::UnboundedReceiver<(u8, Vec<u8>)>>,
@@ -164,7 +168,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// Builds a session over `link`, keyed by the handshake `root`, on the given side.
+    /// Builds a pre-keyed session without an assigned SID (test/harness path).
+    /// Production callers use `connect` or `accept`.
     pub fn new(link: Box<dyn Link>, root: Root, role: Role) -> Session {
         let (dir_send, dir_recv) = directions(role);
         let link: Arc<dyn Link> = Arc::from(link);
@@ -195,6 +200,9 @@ impl Session {
         ));
 
         Session {
+            uid: None,
+            sid: Sid::NONE,
+            _sid_lease: None,
             inner,
             accept_rx: AsyncMutex::new(accept_rx),
             control_rx: AsyncMutex::new(control_rx),
@@ -207,16 +215,22 @@ impl Session {
     /// Returns the session and the server's handshake payload (`payload2`).
     pub async fn connect(
         link: Box<dyn Link>,
-        client_static: &[u8; 32],
+        uid: Uid,
+        psk: &Psk,
         server_pub: &[u8; 32],
         payload1: &[u8],
     ) -> Result<(Session, Vec<u8>)> {
-        let mut init = Initiator::new(client_static, server_pub).map_err(hs_err)?;
+        let mut init = Initiator::new(uid, psk, server_pub).map_err(hs_err)?;
         let msg1 = init.write_msg1(payload1).map_err(hs_err)?;
         link.send(&msg1).await?;
         let msg2 = link.recv().await?;
         let (payload2, root) = init.read_msg2(&msg2).map_err(hs_err)?;
-        Ok((Session::new(link, root, Role::Client), payload2))
+        let (sid, payload2) = wire::split_session_response(&payload2)
+            .map_err(|_| Error::Io(std::io::Error::other("invalid handshake SID")))?;
+        let mut session = Session::new(link, root, Role::Client);
+        session.uid = Some(uid);
+        session.sid = sid;
+        Ok((session, payload2.to_vec()))
     }
 
     /// Server side: completes the handshake over `link`, sending `payload2`. Returns the session and
@@ -224,14 +238,37 @@ impl Session {
     pub async fn accept(
         link: Box<dyn Link>,
         server_static: &[u8; 32],
+        users: &HashMap<Uid, Psk>,
         payload2: &[u8],
     ) -> Result<(Session, Vec<u8>)> {
-        let mut resp = Responder::new(server_static).map_err(hs_err)?;
         let msg1 = link.recv().await?;
+        let uid = handshake::peek_uid(&msg1).map_err(hs_err)?;
+        let psk = users
+            .get(&uid)
+            .ok_or_else(|| hs_err(handshake::Error::Credential))?;
+        let mut resp = Responder::new(uid, psk, server_static).map_err(hs_err)?;
         let payload1 = resp.read_msg1(&msg1).map_err(hs_err)?;
-        let (msg2, root) = resp.write_msg2(payload2).map_err(hs_err)?;
+        handshake::remember_authenticated_msg1(&msg1).map_err(hs_err)?;
+        let lease = SidLease::allocate();
+        let response = wire::session_response(lease.sid(), payload2)
+            .map_err(|_| Error::Io(std::io::Error::other("invalid allocated SID")))?;
+        let (msg2, root) = resp.write_msg2(&response).map_err(hs_err)?;
         link.send(&msg2).await?;
-        Ok((Session::new(link, root, Role::Server), payload1))
+        let mut session = Session::new(link, root, Role::Server);
+        session.uid = Some(uid);
+        session.sid = lease.sid();
+        session._sid_lease = Some(lease);
+        Ok((session, payload1))
+    }
+
+    /// Authenticated registered user, or None for pre-keyed harness sessions.
+    pub fn uid(&self) -> Option<Uid> {
+        self.uid
+    }
+
+    /// The server-assigned logical session ID. Zero is reserved for pre-keyed harness sessions.
+    pub fn sid(&self) -> Sid {
+        self.sid
     }
 
     /// Opens a new **bulk** application stream (odd lanes for the client, even for the server).
@@ -760,24 +797,83 @@ mod tests {
         use mistilteinn_core::handshake::generate_keypair;
         let (la, lb) = loopback::pair();
         let server_kp = generate_keypair();
-        let client_kp = generate_keypair();
-
+        let uid = Uid(9);
+        let psk = handshake::generate_psk();
+        let users = HashMap::from([(uid, psk)]);
         let sp = server_kp.private;
-        let srv = tokio::spawn(async move { Session::accept(lb, &sp, b"SID2").await });
+        let srv = tokio::spawn(async move {
+            Session::accept(lb, &sp, &users, b"server payload").await
+        });
         let (client, server_payload) =
-            Session::connect(la, &client_kp.private, &server_kp.public, b"UID1")
+            Session::connect(la, uid, &psk, &server_kp.public, b"client payload")
                 .await
                 .unwrap();
         let (server, client_payload) = srv.await.unwrap().unwrap();
 
-        assert_eq!(server_payload, b"SID2");
-        assert_eq!(client_payload, b"UID1");
+        assert_eq!(server_payload, b"server payload");
+        assert_ne!(client.sid(), Sid::NONE);
+        assert_eq!(client.sid(), server.sid());
+        assert_eq!(client_payload, b"client payload");
+        assert_eq!(client.uid(), Some(uid));
+        assert_eq!(server.uid(), Some(uid));
 
         // full stack: Noise handshake → derived root → encrypted mux stream
         let cs = client.open_stream().await.unwrap();
         cs.send(b"secure hello").await.unwrap();
         let mut ss = server.accept_stream().await.unwrap();
         assert_eq!(ss.recv().await.unwrap(), b"secure hello");
+
+        let sid = client.sid();
+        let (na, nb) = loopback::pair();
+        client.migrate(na).await.unwrap();
+        server.migrate(nb).await.unwrap();
+        assert_eq!(client.sid(), sid);
+        assert_eq!(server.sid(), sid);
+        cs.send(b"same session").await.unwrap();
+        assert_eq!(ss.recv().await.unwrap(), b"same session");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_ids_are_distinct() {
+        use mistilteinn_core::handshake::generate_keypair;
+        let server_key = generate_keypair();
+        let users: HashMap<_, _> = (1..=5)
+            .map(|id| (Uid(id), handshake::generate_psk()))
+            .collect();
+        let mut sessions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in 0..20 {
+            let uid = Uid(id % 5 + 1);
+            let psk = users.get(&uid).unwrap();
+            let (la, lb) = loopback::pair();
+            let (client, server) = tokio::join!(
+                Session::connect(la, uid, psk, &server_key.public, b""),
+                Session::accept(lb, &server_key.private, &users, b""),
+            );
+            let (client, _) = client.unwrap();
+            let (server, _) = server.unwrap();
+            assert_ne!(client.sid(), Sid::NONE);
+            assert_eq!(client.sid(), server.sid());
+            assert_eq!(server.uid(), Some(uid));
+            assert!(seen.insert(server.sid()));
+            sessions.push((client, server));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_user_and_wrong_psk_cannot_establish_session() {
+        let sk = handshake::generate_keypair();
+        let psk = handshake::generate_psk();
+        let users = HashMap::from([(Uid(1), psk)]);
+        for (uid, attempted_psk) in [(Uid(2), psk), (Uid(1), [5; 32])] {
+            let (la, lb) = loopback::pair();
+            let (client, server) = tokio::join!(
+                Session::connect(la, uid, &attempted_psk, &sk.public, b""),
+                Session::accept(lb, &sk.private, &users, b""),
+            );
+            assert!(client.is_err());
+            assert!(server.is_err());
+        }
     }
 
     #[tokio::test]

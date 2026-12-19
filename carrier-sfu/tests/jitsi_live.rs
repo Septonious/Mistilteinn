@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mistilteinn_carrier_sfu::jitsi::{connect, JitsiCarrier, JitsiConfig};
-use mistilteinn_core::handshake::generate_keypair;
+use mistilteinn_core::handshake::{generate_keypair, generate_psk};
+use mistilteinn_core::session::Uid;
+use std::collections::HashMap;
 use mistilteinn_manager::Manager;
 use mistilteinn_mux::Session;
 use mistilteinn_relay::{forward, serve};
@@ -173,10 +175,13 @@ async fn multi_room() {
     // One session and one local entry point per room.
     let mut entries = Vec::new();
     for (i, c, s) in links {
-        let (ck, sk) = (generate_keypair(), generate_keypair());
+        let sk = generate_keypair();
+        let uid = Uid(1);
+        let psk = generate_psk();
+        let users = HashMap::from([(uid, psk)]);
         let (client, server) = tokio::join!(
-            Session::connect(c, &ck.private, &sk.public, b""),
-            Session::accept(s, &sk.private, b""),
+            Session::connect(c, uid, &psk, &sk.public, b""),
+            Session::accept(s, &sk.private, &users, b""),
         );
         tokio::spawn(serve(server.expect("server handshake").0));
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
