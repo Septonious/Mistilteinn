@@ -1117,6 +1117,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mistilteinn-classifier"
+version = "0.1.0"
+
+[[package]]
 name = "mistilteinn-control"
 version = "0.1.0"
 dependencies = [
@@ -1176,6 +1180,7 @@ dependencies = [
 name = "mistilteinn-router"
 version = "0.1.0"
 dependencies = [
+ "mistilteinn-classifier",
  "mistilteinn-transport",
 ]
 

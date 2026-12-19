@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 mistilteinn-transport = { path = "../transport" }
+mistilteinn-classifier = { path = "../classifier" }
 
 [lints.rust]
 unsafe_code = "forbid"

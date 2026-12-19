@@ -34,6 +34,7 @@
 //! [`probe`]: mistilteinn_transport::probe
 //! [`estimate`]: mistilteinn_transport::estimate
 
+use mistilteinn_classifier::Class;
 use mistilteinn_transport::estimate::{Direction, Kind, NetworkModel, Phase, State};
 use mistilteinn_transport::probe::NetworkState;
 
@@ -144,6 +145,33 @@ pub fn select(conds: Conditions, carriers: &[CarrierDesc]) -> Vec<CarrierId> {
         primaries
     };
     chosen.into_iter().map(|c| c.id).collect()
+}
+
+/// Whether a carrier can carry a given traffic class well (spec §15/§16). Derived from the carrier's
+/// shape, no extra config: a **DNS tunnel** is fast but low-throughput (interactive only); a
+/// **`high_latency`** carrier (IMAP) is throughput-only (bulk only); everything else (SFU rooms, P2P)
+/// carries both.
+pub fn carries(c: &CarrierDesc, class: Class) -> bool {
+    match class {
+        Class::Interactive => c.scope == CarrierScope::DnsTunnel || !c.high_latency,
+        Class::Bulk => c.scope != CarrierScope::DnsTunnel,
+    }
+}
+
+/// Routes a flow of class `class`: the [`select`] preference order, filtered to the carriers that can
+/// carry that class. Interactive flows get the fast-path carriers (SFU/P2P, or DNS as last resort),
+/// bulk flows the high-goodput ones (SFU/P2P/IMAP). With a single dual-capable carrier both classes
+/// return it — the interactive/bulk split is then two reserved lanes within that carrier's session.
+pub fn route(class: Class, conds: Conditions, carriers: &[CarrierDesc]) -> Vec<CarrierId> {
+    select(conds, carriers)
+        .into_iter()
+        .filter(|id| {
+            carriers
+                .iter()
+                .find(|c| c.id == *id)
+                .is_some_and(|c| carries(c, class))
+        })
+        .collect()
 }
 
 /// The DNS tunnel to run *alongside* the primary as a fast feedback / lightweight-interactive
@@ -319,6 +347,42 @@ mod tests {
     #[test]
     fn offline_selects_nothing() {
         assert!(select(conds(NetworkState::Offline, true), &fleet()).is_empty());
+    }
+
+    #[test]
+    fn carries_by_carrier_shape() {
+        use CarrierHealth::Good;
+        use CarrierScope::*;
+        let sfu = desc(1, Domestic, 0, true, false, Good); // not high-latency, not DNS
+        let imap = desc(4, Domestic, 3, false, true, Good); // high-latency
+        let dns = desc(5, DnsTunnel, 4, false, false, Good);
+        // SFU carries both; IMAP bulk only; DNS interactive only.
+        assert!(carries(&sfu, Class::Interactive) && carries(&sfu, Class::Bulk));
+        assert!(!carries(&imap, Class::Interactive) && carries(&imap, Class::Bulk));
+        assert!(carries(&dns, Class::Interactive) && !carries(&dns, Class::Bulk));
+    }
+
+    #[test]
+    fn route_filters_select_by_class() {
+        use CarrierHealth::{Dead, Good};
+        use CarrierScope::*;
+        // Only IMAP (bulk-only) and DNS (interactive-only) survive; SFUs dead.
+        let carriers = vec![
+            desc(1, Foreign, 0, true, false, Dead),
+            desc(2, Domestic, 1, true, false, Dead),
+            desc(4, Domestic, 3, false, true, Good),   // IMAP
+            desc(5, DnsTunnel, 4, false, false, Good), // DNS
+        ];
+        let h = conds(NetworkState::Healthy, true);
+        // IMAP is the only live primary, so select() returns it; DNS is withheld as last resort.
+        // Bulk routes to IMAP; interactive has no live interactive-capable primary here.
+        assert_eq!(route(Class::Bulk, h, &carriers), vec![CarrierId(4)]);
+        assert!(route(Class::Interactive, h, &carriers).is_empty());
+
+        // A healthy SFU carries both classes.
+        let sfu = vec![desc(2, Domestic, 1, false, false, Good)];
+        assert_eq!(route(Class::Interactive, h, &sfu), vec![CarrierId(2)]);
+        assert_eq!(route(Class::Bulk, h, &sfu), vec![CarrierId(2)]);
     }
 
     #[test]
