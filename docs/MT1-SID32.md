@@ -90,6 +90,31 @@ Run:
 - `cargo test -p mistilteinn-core --release benchmark_handshake_cpu -- --ignored --nocapture`
 
 The benchmark prints paired endpoint CPU handshake p50/p95 in microseconds on the same machine;
-it excludes carrier startup and network RTT. The patch has not been compiled or run where edited.
+it excludes carrier startup and network RTT.
+
+### Qualification on 2026-12-19
+
+Tested merged main `5feba01cb76e4b082ae36ea67b75cb82da6ef4f6` with formatting-only fixes,
+using Rust 1.97.0 on Linux x86_64. Locked workspace tests: 147 passed, 0 failed,
+7 ignored (6 live-network tests and the CPU benchmark). Clippy with warnings denied,
+formatter after cleanup, standalone binary build, and all 11 Node worker tests passed.
+
+Three release-mode runs, 1,000 paired handshakes per pattern per run, after other
+builds completed:
+
+| Run | IK CPU p50/p95 | NKpsk0 CPU p50/p95 |
+|---|---:|---:|
+| 1 | 501 / 592 µs | 270 / 342 µs |
+| 2 | 516 / 715 µs | 275 / 427 µs |
+| 3 | 503 / 610 µs | 270 / 345 µs |
+
+Median of the three run-level percentiles: 503 → 270 µs p50 (~46% less)
+and 610 → 345 µs p95 (~43% less). This is CPU-only, not end-to-end startup RTT.
+
+Separate client/server debug binaries were also exercised over the loopback TCP
+baseline carrier against a local echo destination through SOCKS5. Invalid PSK and
+unknown UID were rejected, 256 KiB round-tripped byte-exact, and the server manifest
+was received and cached. Local ping p50/p95 was 0.699/0.935 ms (100 samples).
+This does not qualify separate-host, real-carrier, loaded-latency, or mobile tests.
 
 References: https://noiseprotocol.org/noise.html (sections 7 and 9), snow 0.9 raw split API.

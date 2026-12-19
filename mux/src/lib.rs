@@ -801,9 +801,8 @@ mod tests {
         let psk = handshake::generate_psk();
         let users = HashMap::from([(uid, psk)]);
         let sp = server_kp.private;
-        let srv = tokio::spawn(async move {
-            Session::accept(lb, &sp, &users, b"server payload").await
-        });
+        let srv =
+            tokio::spawn(async move { Session::accept(lb, &sp, &users, b"server payload").await });
         let (client, server_payload) =
             Session::connect(la, uid, &psk, &server_kp.public, b"client payload")
                 .await

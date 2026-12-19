@@ -20,15 +20,17 @@ fingerprintable protocol. Everything is framed in the unified **MT/1** format wi
 Data-path flow: `probe` → `router.select` → `manager.establish` → `Carrier` → `Link` → `mux.Session`
 → `relay`.
 
-**Tests:** 89 Rust (plus 3 ignored live Jitsi tests) + 5 Node passing; `clippy -D warnings` clean; `cargo fmt --check` clean; `unsafe`
-forbidden in every crate. Run: `cargo test --workspace` and `cd worker && node --test`.
+**Tests (2026-12-19, merged SID32 revision):** 147 Rust passed (7 ignored) + 11 Node passed;
+`clippy -D warnings` clean; `cargo fmt --check` clean after formatting cleanup; `unsafe`
+forbidden in every crate. CPU handshake benchmark and standalone local TCP/SOCKS5 smoke test also passed.
+Run: `cargo test --workspace --locked` and `cd worker && node --test`.
 
 ## MT/1 authenticated handshake and SID32 revision
 
 The logical session ID is a server-assigned, nonzero 32-bit unsigned integer.
 The client authenticates with a unique random per-user PSK and pins the server X25519 public key.
 See [MT/1 handshake and SID32 wire](MT1-SID32.md) for the format, compatibility,
-credential configuration, and test requirements. The historical test totals above predate this change.
+credential configuration, and qualification results. Separate-host carrier testing remains pending.
 
 ## Proven in-process (no live servers)
 

@@ -256,16 +256,20 @@ mod tests {
             .read_msg1(&m1)
             .is_err());
         assert!(Responder::new(UID, &PSK, &other.private)
-            .unwrap().read_msg1(&m1).is_err());
+            .unwrap()
+            .read_msg1(&m1)
+            .is_err());
         let mut wrong_uid = m1.clone();
         wrong_uid[..4].copy_from_slice(&Uid(8).to_bytes());
         assert!(Responder::new(Uid(8), &PSK, &server.private)
-            .unwrap().read_msg1(&wrong_uid)
+            .unwrap()
+            .read_msg1(&wrong_uid)
             .is_err());
         let mut tampered = m1.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(Responder::new(UID, &PSK, &server.private)
-            .unwrap().read_msg1(&tampered)
+            .unwrap()
+            .read_msg1(&tampered)
             .is_err());
         assert!(peek_uid(&m1[..51]).is_err());
         assert!(peek_uid(&vec![0; MSG1_MIN + MAX_PAYLOAD + 1]).is_err());
@@ -384,13 +388,15 @@ mod tests {
         let mut legacy = Builder::new("Noise_IK_25519_ChaChaPoly_SHA256".parse().unwrap())
             .local_private_key(&client.private)
             .remote_public_key(&server.public)
-            .build_initiator().unwrap();
+            .build_initiator()
+            .unwrap();
         let mut msg = vec![0; 128];
         msg[..4].copy_from_slice(&UID.to_bytes());
         let n = legacy.write_message(b"", &mut msg[4..]).unwrap();
         msg.truncate(4 + n);
         assert!(Responder::new(UID, &PSK, &server.private)
-            .unwrap().read_msg1(&msg)
+            .unwrap()
+            .read_msg1(&msg)
             .is_err());
     }
 }

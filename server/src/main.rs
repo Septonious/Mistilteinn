@@ -16,7 +16,10 @@ async fn main() -> ExitCode {
     }
 
     if args.get(1).map(String::as_str) == Some("user-keygen") {
-        println!("{}", hex::encode(mistilteinn_core::handshake::generate_psk()));
+        println!(
+            "{}",
+            hex::encode(mistilteinn_core::handshake::generate_psk())
+        );
         return ExitCode::SUCCESS;
     }
 

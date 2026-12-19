@@ -136,10 +136,9 @@ pub async fn run_client(cfg: ClientConfig) -> std::io::Result<()> {
     }
 
     let link = connect_carrier(&cfg.carrier).await?;
-    let (session, _payload2) =
-        Session::connect(link, Uid(cfg.uid), &psk, &server_pub, b"")
-            .await
-            .map_err(io)?;
+    let (session, _payload2) = Session::connect(link, Uid(cfg.uid), &psk, &server_pub, b"")
+        .await
+        .map_err(io)?;
     let session = Arc::new(session);
     log::info!(
         "session {:08x} up over {}",

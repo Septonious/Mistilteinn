@@ -266,11 +266,9 @@ mod tests {
     fn rejects_empty_zero_and_duplicate_user_credentials() {
         assert!(decode_users(&HashMap::new()).is_err());
         assert!(decode_users(&HashMap::from([(1, "00".repeat(32))])).is_err());
-        assert!(decode_users(&HashMap::from([
-            (1, "ab".repeat(32)),
-            (2, "ab".repeat(32))
-        ]))
-        .is_err());
+        assert!(
+            decode_users(&HashMap::from([(1, "ab".repeat(32)), (2, "ab".repeat(32))])).is_err()
+        );
         let users = decode_users(&HashMap::from([(9, "ab".repeat(32))])).unwrap();
         assert_eq!(users.get(&Uid(9)), Some(&[0xab; 32]));
     }
