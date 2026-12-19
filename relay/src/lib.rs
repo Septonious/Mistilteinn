@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use mistilteinn_classifier::{Class, Classifier, Flow, Proto};
 use mistilteinn_mux::{MuxStream, Session};
 
 pub mod p2p;
@@ -50,14 +51,18 @@ async fn handle_egress(mut stream: MuxStream) {
 
 /// Client side: forward every connection accepted on `listener` to `target` through the server.
 ///
-/// `target` is a `host:port` the server will dial. Runs until `listener` errors. Spawns a task per
-/// connection.
+/// `target` is a `host:port` the server will dial. Each connection's stream is opened on the
+/// interactive or bulk path per the classifier (§15), so the mux writer prioritizes latency-sensitive
+/// flows. Runs until `listener` errors. Spawns a task per connection.
 pub async fn forward(session: Arc<Session>, listener: TcpListener, target: String) {
+    // Fixed target per listener (the port-forward shortcut), so classify once. Per-connection
+    // classification (with app id / SNI) comes with the SOCKS/tun ingress.
+    let interactive = target_is_interactive(&target);
     while let Ok((tcp, _)) = listener.accept().await {
         let session = session.clone();
         let target = target.clone();
         tokio::spawn(async move {
-            let Ok(stream) = session.open_stream().await else {
+            let Ok(stream) = session.open_stream_classed(interactive).await else {
                 return;
             };
             if stream.send(target.as_bytes()).await.is_err() {
@@ -66,6 +71,21 @@ pub async fn forward(session: Arc<Session>, listener: TcpListener, target: Strin
             let _ = pipe(stream, tcp).await;
         });
     }
+}
+
+/// Classifies a `host:port` target as interactive vs bulk (TCP; no app id at this layer).
+fn target_is_interactive(target: &str) -> bool {
+    let (host, port) = match target.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(0)),
+        None => (target, 0),
+    };
+    let flow = Flow {
+        proto: Proto::Tcp,
+        dst_port: port,
+        app: None,
+        host: Some(host),
+    };
+    Classifier::with_defaults().classify(&flow) == Class::Interactive
 }
 
 /// Pipes bytes both ways between one mux stream and one TCP connection until either end closes.

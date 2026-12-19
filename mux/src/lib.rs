@@ -48,6 +48,9 @@ fn directions(role: Role) -> (Direction, Direction) {
 struct WriteReq {
     lane: u64,
     data: Vec<u8>,
+    // Interactive (latency-sensitive) data gets scheduler priority over bulk; control records are
+    // false (they are ordering barriers, §scheduler).
+    interactive: bool,
 }
 
 enum StreamItem {
@@ -73,6 +76,7 @@ struct Inner {
 /// peer's records in order, returning `None` at end of stream.
 pub struct MuxStream {
     lane: u64,
+    interactive: bool,
     write_tx: mpsc::Sender<WriteReq>,
     read_rx: mpsc::UnboundedReceiver<StreamItem>,
 }
@@ -83,12 +87,18 @@ impl MuxStream {
         self.lane
     }
 
+    /// Whether this stream is interactive (latency-prioritized) rather than bulk.
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
     /// Queues `data` as one record on this stream.
     pub async fn send(&self, data: &[u8]) -> Result<()> {
         self.write_tx
             .send(WriteReq {
                 lane: self.lane,
                 data: data.to_vec(),
+                interactive: self.interactive,
             })
             .await
             .map_err(|_| Error::Closed)
@@ -117,6 +127,7 @@ impl MuxStream {
             .send(WriteReq {
                 lane: CONTROL_LANE,
                 data: control_tlv(typ, self.lane),
+                interactive: false,
             })
             .await
             .map_err(|_| Error::Closed)
@@ -130,6 +141,16 @@ fn hs_err(_: mistilteinn_core::handshake::Error) -> Error {
 fn control_tlv(typ: u8, lane: u64) -> Vec<u8> {
     let mut v = Vec::new();
     wire::append_tlv(&mut v, typ, &lane.to_be_bytes()).expect("8-byte value fits u16");
+    v
+}
+
+/// OPEN carries the lane (8 B) plus a class byte so the peer's accepted stream inherits the flow's
+/// class (interactive vs bulk) and prioritizes its own direction to match.
+fn open_tlv(lane: u64, interactive: bool) -> Vec<u8> {
+    let mut val = lane.to_be_bytes().to_vec();
+    val.push(interactive as u8);
+    let mut v = Vec::new();
+    wire::append_tlv(&mut v, tlv::OPEN, &val).expect("9-byte value fits u16");
     v
 }
 
@@ -213,8 +234,14 @@ impl Session {
         Ok((Session::new(link, root, Role::Server), payload1))
     }
 
-    /// Opens a new application stream (odd lanes for the client, even for the server).
+    /// Opens a new **bulk** application stream (odd lanes for the client, even for the server).
     pub async fn open_stream(&self) -> Result<MuxStream> {
+        self.open_stream_classed(false).await
+    }
+
+    /// Opens a new application stream of the given class. Interactive streams get scheduler priority
+    /// over bulk on the writer, and the class is carried in OPEN so the peer prioritizes its side too.
+    pub async fn open_stream_classed(&self, interactive: bool) -> Result<MuxStream> {
         let lane = self.inner.next_lane.fetch_add(2, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded_channel();
         self.inner.streams.lock().unwrap().insert(lane, tx);
@@ -222,12 +249,14 @@ impl Session {
             .write_tx
             .send(WriteReq {
                 lane: CONTROL_LANE,
-                data: control_tlv(tlv::OPEN, lane),
+                data: open_tlv(lane, interactive),
+                interactive: false,
             })
             .await
             .map_err(|_| Error::Closed)?;
         Ok(MuxStream {
             lane,
+            interactive,
             write_tx: self.inner.write_tx.clone(),
             read_rx: rx,
         })
@@ -273,6 +302,7 @@ impl Session {
             .send(WriteReq {
                 lane: CONTROL_LANE,
                 data,
+                interactive: false,
             })
             .await
             .map_err(|_| Error::Closed)
@@ -364,18 +394,18 @@ fn fair_queue(reqs: Vec<WriteReq>) -> Vec<WriteReq> {
         return reqs;
     }
     let mut out = Vec::with_capacity(reqs.len());
-    let mut lanes: Vec<(u64, VecDeque<WriteReq>)> = Vec::new();
+    let mut lanes: Vec<(u64, bool, VecDeque<WriteReq>)> = Vec::new();
     for r in reqs {
         if r.lane == CONTROL_LANE {
             drain_round_robin(&mut lanes, &mut out); // flush the buffered run, then the barrier
             out.push(r);
             continue;
         }
-        match lanes.iter_mut().find(|(l, _)| *l == r.lane) {
-            Some((_, q)) => q.push_back(r),
+        match lanes.iter_mut().find(|(l, _, _)| *l == r.lane) {
+            Some((_, _, q)) => q.push_back(r),
             None => {
-                let l = r.lane;
-                lanes.push((l, VecDeque::from([r])));
+                let (l, i) = (r.lane, r.interactive);
+                lanes.push((l, i, VecDeque::from([r])));
             }
         }
     }
@@ -383,16 +413,23 @@ fn fair_queue(reqs: Vec<WriteReq>) -> Vec<WriteReq> {
     out
 }
 
-/// Emits the buffered per-lane runs one record per lane per cycle (each lane keeps its order), then
-/// clears them. Helper for [`fair_queue`].
-fn drain_round_robin(lanes: &mut Vec<(u64, VecDeque<WriteReq>)>, out: &mut Vec<WriteReq>) {
-    let mut any = true;
-    while any {
-        any = false;
-        for (_, q) in lanes.iter_mut() {
-            if let Some(r) = q.pop_front() {
-                out.push(r);
-                any = true;
+/// Emits the buffered per-lane runs, **interactive lanes first** (round-robin among themselves), then
+/// bulk lanes (round-robin) — one record per lane per cycle so each lane keeps its order and no bulk
+/// flood starves another bulk lane, while a latency-sensitive lane jumps the whole bulk backlog.
+/// Helper for [`fair_queue`].
+fn drain_round_robin(lanes: &mut Vec<(u64, bool, VecDeque<WriteReq>)>, out: &mut Vec<WriteReq>) {
+    for want_interactive in [true, false] {
+        let mut any = true;
+        while any {
+            any = false;
+            for (_, interactive, q) in lanes.iter_mut() {
+                if *interactive != want_interactive {
+                    continue;
+                }
+                if let Some(r) = q.pop_front() {
+                    out.push(r);
+                    any = true;
+                }
             }
         }
     }
@@ -537,16 +574,19 @@ async fn handle_control(
         // Stream lifecycle (OPEN/CLOSE/RESET) carries an 8-byte lane id and is handled here; every
         // other control type is application/control-plane traffic surfaced via recv_control.
         if matches!(t.typ, tlv::OPEN | tlv::CLOSE | tlv::RESET) {
-            let Ok(bytes) = <[u8; 8]>::try_from(t.value) else {
+            // OPEN carries lane(8) + class(1); CLOSE/RESET carry lane(8).
+            let Some(head) = t.value.get(..8) else {
                 continue;
             };
-            let lane = u64::from_be_bytes(bytes);
+            let lane = u64::from_be_bytes(head.try_into().expect("8 bytes"));
             match t.typ {
                 x if x == tlv::OPEN => {
+                    let interactive = t.value.get(8).is_some_and(|&b| b != 0);
                     let (tx, rx) = mpsc::unbounded_channel();
                     inner.streams.lock().unwrap().insert(lane, tx);
                     let s = MuxStream {
                         lane,
+                        interactive,
                         write_tx: inner.write_tx.clone(),
                         read_rx: rx,
                     };
@@ -574,24 +614,23 @@ mod tests {
     use super::*;
     use mistilteinn_transport::loopback;
 
+    fn wr(lane: u64, b: u8, interactive: bool) -> WriteReq {
+        WriteReq {
+            lane,
+            data: vec![b],
+            interactive,
+        }
+    }
+
     #[test]
-    fn fair_queue_interleaves_without_reordering_lanes() {
-        // Lane 7 floods 5 records; lane 3 (interactive) has 1 enqueued last.
-        let mut reqs: Vec<WriteReq> = (0..5)
-            .map(|i| WriteReq {
-                lane: 7,
-                data: vec![i],
-            })
-            .collect();
-        reqs.push(WriteReq {
-            lane: 3,
-            data: vec![99],
-        });
+    fn fair_queue_prioritizes_interactive_lane() {
+        // Lane 7 floods 5 bulk records; lane 3 has 1 interactive record enqueued last.
+        let mut reqs: Vec<WriteReq> = (0..5).map(|i| wr(7, i, false)).collect();
+        reqs.push(wr(3, 99, true));
         let out = fair_queue(reqs);
-        // The lone lane-3 record reaches cycle 0 (position < the number of lanes), not the tail.
-        let pos = out.iter().position(|r| r.lane == 3).unwrap();
-        assert!(pos < 2, "interactive lane stuck at {pos}");
-        // Lane 7 keeps its own order.
+        // The interactive record jumps the whole bulk backlog.
+        assert_eq!(out[0].lane, 3, "interactive lane did not get priority");
+        // Bulk lane 7 keeps its own order.
         let l7: Vec<u8> = out
             .iter()
             .filter(|r| r.lane == 7)
@@ -602,43 +641,35 @@ mod tests {
     }
 
     #[test]
+    fn fair_queue_interleaves_bulk_lanes() {
+        // Two bulk lanes: round-robin fairness, each keeps its order, neither starves.
+        let reqs = vec![
+            wr(7, 0, false),
+            wr(7, 1, false),
+            wr(9, 10, false),
+            wr(7, 2, false),
+        ];
+        let out = fair_queue(reqs);
+        let l7: Vec<u8> = out
+            .iter()
+            .filter(|r| r.lane == 7)
+            .map(|r| r.data[0])
+            .collect();
+        assert_eq!(l7, vec![0, 1, 2]);
+        assert!(out.iter().position(|r| r.lane == 9).unwrap() < 2); // not stuck behind all of lane 7
+    }
+
+    #[test]
     fn fair_queue_never_moves_data_across_control() {
         // OPEN must precede its lane's data; FIN must follow it. Barriers keep that order.
-        let open = WriteReq {
-            lane: CONTROL_LANE,
-            data: vec![1],
-        };
-        let fin = WriteReq {
-            lane: CONTROL_LANE,
-            data: vec![2],
-        };
         let reqs = vec![
-            WriteReq {
-                lane: CONTROL_LANE,
-                data: vec![0],
-            }, // some earlier control
-            WriteReq {
-                lane: 5,
-                data: vec![10],
-            }, // data before OPEN(6)
-            WriteReq {
-                lane: CONTROL_LANE,
-                data: vec![1],
-            }, // OPEN(6) barrier
-            WriteReq {
-                lane: 6,
-                data: vec![20],
-            }, // data after OPEN(6)
-            WriteReq {
-                lane: CONTROL_LANE,
-                data: vec![2],
-            }, // FIN(6) barrier
-            WriteReq {
-                lane: 6,
-                data: vec![21],
-            }, // (would be a protocol error, but must stay put)
+            wr(CONTROL_LANE, 0, false), // some earlier control
+            wr(5, 10, false),           // data before OPEN(6)
+            wr(CONTROL_LANE, 1, false), // OPEN(6) barrier
+            wr(6, 20, false),           // data after OPEN(6)
+            wr(CONTROL_LANE, 2, false), // FIN(6) barrier
+            wr(6, 21, false),           // (would be a protocol error, but must stay put)
         ];
-        let _ = (&open, &fin);
         let out = fair_queue(reqs);
         let lanes: Vec<u64> = out.iter().map(|r| r.lane).collect();
         // Every data record stays on its original side of each control barrier.
@@ -658,6 +689,17 @@ mod tests {
             d6_first > open_at && d6_first < fin_at,
             "lane-6 data escaped its OPEN/FIN: {lanes:?}"
         );
+    }
+
+    // The flow class set by open_stream_classed crosses to the peer in OPEN, so the accepted stream
+    // prioritizes its own direction to match.
+    #[tokio::test]
+    async fn open_classed_crosses_to_peer() {
+        let (c, s) = sessions();
+        let _ci = c.open_stream_classed(true).await.unwrap();
+        assert!(s.accept_stream().await.unwrap().interactive());
+        let _cb = c.open_stream().await.unwrap(); // bulk default
+        assert!(!s.accept_stream().await.unwrap().interactive());
     }
 
     fn sessions() -> (Session, Session) {

@@ -1171,6 +1171,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "mistilteinn-carrier-sfu",
+ "mistilteinn-classifier",
  "mistilteinn-mux",
  "mistilteinn-transport",
  "tokio",
