@@ -174,6 +174,14 @@ pub fn route(class: Class, conds: Conditions, carriers: &[CarrierDesc]) -> Vec<C
         .collect()
 }
 
+/// Rooms to hold back for the interactive (fast) path out of a pool of `total` SFU rooms: **at least
+/// 1, plus 10%** of the total (never more than `total`). Bulk flows use the rest; the carrier runtime
+/// enforces the split when it assigns flows to rooms, so a bulk surge can never consume every room
+/// and strand latency-sensitive traffic.
+pub fn reserved_fast_rooms(total: usize) -> usize {
+    (1 + total / 10).min(total)
+}
+
 /// The DNS tunnel to run *alongside* the primary as a fast feedback / lightweight-interactive
 /// side-channel — the one case MultiDNS is used while another carrier is alive. Returns a DNS
 /// carrier only when the chosen primary is a `high_latency` carrier (IMAP), a DNS carrier is alive,
@@ -347,6 +355,15 @@ mod tests {
     #[test]
     fn offline_selects_nothing() {
         assert!(select(conds(NetworkState::Offline, true), &fleet()).is_empty());
+    }
+
+    #[test]
+    fn reserved_fast_rooms_is_one_plus_ten_percent() {
+        assert_eq!(reserved_fast_rooms(0), 0);
+        assert_eq!(reserved_fast_rooms(1), 1); // the +1 floor
+        assert_eq!(reserved_fast_rooms(10), 2); // 1 + 10%
+        assert_eq!(reserved_fast_rooms(20), 3);
+        assert_eq!(reserved_fast_rooms(100), 11);
     }
 
     #[test]
