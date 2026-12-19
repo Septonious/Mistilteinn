@@ -75,10 +75,16 @@ pub async fn forward(session: Arc<Session>, listener: TcpListener, target: Strin
 
 /// Classifies a `host:port` target as interactive vs bulk (TCP; no app id at this layer).
 fn target_is_interactive(target: &str) -> bool {
-    let (host, port) = match target.rsplit_once(':') {
-        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(0)),
-        None => (target, 0),
-    };
+    match target.rsplit_once(':') {
+        Some((h, p)) => classify_tcp(h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(0)),
+        None => classify_tcp(target, 0),
+    }
+}
+
+/// Whether a TCP flow to `host:port` is interactive (fast path) vs bulk. App id is unavailable at
+/// this ingress — it is attached per-UID by the Android VpnService tun, which also carries UDP
+/// (non-443 UDP → fast); both plug into the same [`Classifier`].
+fn classify_tcp(host: &str, port: u16) -> bool {
     let flow = Flow {
         proto: Proto::Tcp,
         dst_port: port,
@@ -86,6 +92,87 @@ fn target_is_interactive(target: &str) -> bool {
         host: Some(host),
     };
     Classifier::with_defaults().classify(&flow) == Class::Interactive
+}
+
+/// Client side, **SOCKS5 front end**: accept SOCKS5 CONNECT on `listener`, classify each connection
+/// by its requested target, and forward it through the server on an interactive or bulk lane — the
+/// per-connection classifier workflow (spec §16). The classifier runs entirely client-side.
+///
+/// shortcut: CONNECT (TCP) + no-auth only. UDP ASSOCIATE (so non-443 UDP takes the fast path) and
+/// per-UID app-id tagging arrive with the Android VpnService tun ingress.
+pub async fn socks5(session: Arc<Session>, listener: TcpListener) {
+    while let Ok((tcp, _)) = listener.accept().await {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _ = handle_socks5(session, tcp).await;
+        });
+    }
+}
+
+/// SOCKS5 reply with the given status and a 0.0.0.0:0 bound address (we expose none).
+fn socks_reply(status: u8) -> [u8; 10] {
+    [0x05, status, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+}
+
+async fn handle_socks5(session: Arc<Session>, mut tcp: TcpStream) -> std::io::Result<()> {
+    // Greeting: [ver=5, nmethods, methods…] → offer no authentication.
+    let mut head = [0u8; 2];
+    tcp.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Ok(());
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    tcp.read_exact(&mut methods).await?;
+    tcp.write_all(&[0x05, 0x00]).await?;
+
+    // Request: [ver=5, cmd, rsv, atyp, addr, port]. Only CONNECT (0x01) is supported.
+    let mut req = [0u8; 4];
+    tcp.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[1] != 0x01 {
+        tcp.write_all(&socks_reply(0x07)).await?; // command not supported
+        return Ok(());
+    }
+    let host = match req[3] {
+        0x01 => {
+            let mut a = [0u8; 4];
+            tcp.read_exact(&mut a).await?;
+            std::net::Ipv4Addr::from(a).to_string()
+        }
+        0x03 => {
+            let mut l = [0u8; 1];
+            tcp.read_exact(&mut l).await?;
+            let mut d = vec![0u8; l[0] as usize];
+            tcp.read_exact(&mut d).await?;
+            String::from_utf8_lossy(&d).into_owned()
+        }
+        0x04 => {
+            let mut a = [0u8; 16];
+            tcp.read_exact(&mut a).await?;
+            std::net::Ipv6Addr::from(a).to_string()
+        }
+        _ => {
+            tcp.write_all(&socks_reply(0x08)).await?; // address type not supported
+            return Ok(());
+        }
+    };
+    let mut port = [0u8; 2];
+    tcp.read_exact(&mut port).await?;
+    let target = format!("{host}:{}", u16::from_be_bytes(port));
+
+    let interactive = classify_tcp(&host, u16::from_be_bytes(port));
+    let stream = match session.open_stream_classed(interactive).await {
+        Ok(s) => s,
+        Err(_) => {
+            tcp.write_all(&socks_reply(0x01)).await?; // general failure
+            return Ok(());
+        }
+    };
+    if stream.send(target.as_bytes()).await.is_err() {
+        tcp.write_all(&socks_reply(0x01)).await?;
+        return Ok(());
+    }
+    tcp.write_all(&socks_reply(0x00)).await?; // succeeded
+    pipe(stream, tcp).await
 }
 
 /// Pipes bytes both ways between one mux stream and one TCP connection until either end closes.
@@ -195,5 +282,43 @@ mod tests {
         b.read_exact(&mut rb).await.unwrap();
         assert_eq!(&ra, b"aaaa");
         assert_eq!(&rb, b"bbbb");
+    }
+
+    // A SOCKS5 CONNECT is classified and tunnelled end to end: handshake, request, then bytes
+    // round-trip through the mux to the echo destination.
+    #[tokio::test]
+    async fn socks5_tunnels_a_connection() {
+        let echo = echo_server().await; // "127.0.0.1:PORT"
+        let (ehost, eport) = echo.rsplit_once(':').unwrap();
+        let eport: u16 = eport.parse().unwrap();
+        let oct = ehost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+
+        let (la, lb) = loopback::pair();
+        let root = [4u8; 32];
+        let client = Arc::new(Session::new(la, root, Role::Client));
+        tokio::spawn(serve(Session::new(lb, root, Role::Server)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(socks5(client, listener));
+
+        let mut s = TcpStream::connect(&socks_addr).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap(); // greeting: no-auth
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x00]);
+        // CONNECT to the echo over IPv4.
+        s.write_all(&[0x05, 0x01, 0x00, 0x01, oct[0], oct[1], oct[2], oct[3]])
+            .await
+            .unwrap();
+        s.write_all(&eport.to_be_bytes()).await.unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00); // succeeded
+
+        s.write_all(b"through socks").await.unwrap();
+        let mut got = vec![0u8; 13];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"through socks");
     }
 }

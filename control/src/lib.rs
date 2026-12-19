@@ -58,12 +58,33 @@ pub struct CarrierEntry {
 }
 
 /// The server→client carrier manifest (§17.5). `revision` is monotonic; clients reject a rollback.
+///
+/// **Forward/backward compatibility contract.** The manifest is a *tolerant reader*: it MUST stay
+/// deserializable by older clients as the server adds protocols and fields. So the types here
+/// **never** use `#[serde(deny_unknown_fields)]` (unknown JSON fields are ignored), new fields are
+/// added only as optional (`#[serde(default)]`), and a carrier `kind` is a free `String` — a new
+/// kind an old client does not understand deserializes fine and is simply skipped at use (see
+/// [`Manifest::of_kinds`]). An old client still extracts everything it does understand (e.g. new
+/// Kontur room names in a known carrier's `links`). The `tolerates_unknown_protocols_and_fields`
+/// test guards this.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub revision: u64,
     pub deployment_id: String,
     #[serde(default)]
     pub carriers: Vec<CarrierEntry>,
+}
+
+impl Manifest {
+    /// The carriers whose `kind` this client understands, in manifest order — the backward-compatible
+    /// way to consume: carriers of a newer, unknown kind are skipped, but every known carrier (and
+    /// its links, e.g. fresh room names) is kept.
+    pub fn of_kinds<'a>(&'a self, known: &[&str]) -> Vec<&'a CarrierEntry> {
+        self.carriers
+            .iter()
+            .filter(|c| known.contains(&c.kind.as_str()))
+            .collect()
+    }
 }
 
 /// File-backed authoritative manifest store (the server's source of truth, §17.5 / §18).
@@ -272,5 +293,33 @@ mod tests {
         assert_eq!(json, "\"offline\"");
         let back: CarrierStatus = serde_json::from_str("\"dead\"").unwrap();
         assert_eq!(back, CarrierStatus::Dead);
+    }
+
+    // An old client reading a newer server's manifest: unknown top-level fields, an unknown carrier
+    // kind, and unknown per-entry fields are all tolerated; the client still extracts the carriers it
+    // understands and their (possibly new) links.
+    #[test]
+    fn tolerates_unknown_protocols_and_fields() {
+        let newer = r#"{
+            "revision": 9,
+            "deployment_id": "dep-1",
+            "maintenance_window": {"at": 123},
+            "carriers": [
+                {"carrier_id": 2, "kind": "kontur", "status": "healthy",
+                 "links": [{"logical_id": "r1", "url": "https://{space}/mt1new", "priority": 7}]},
+                {"carrier_id": 9, "kind": "telemost", "status": "healthy",
+                 "links": [{"logical_id": "t1", "url": "https://telemost/x"}],
+                 "future_only_field": true}
+            ]
+        }"#;
+        // Deserializes despite the new top-level field, new carrier kind, and new nested fields.
+        let m: Manifest = serde_json::from_str(newer).unwrap();
+        assert_eq!(m.revision, 9);
+        assert_eq!(m.carriers.len(), 2);
+        // The old client uses only the kinds it knows, and still sees the fresh Kontur room name.
+        let usable = m.of_kinds(&["kontur", "jitsi", "p2p"]);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].kind, "kontur");
+        assert_eq!(usable[0].links[0].url, "https://{space}/mt1new");
     }
 }
