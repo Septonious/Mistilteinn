@@ -8,7 +8,7 @@ fingerprintable protocol. Everything is framed in the unified **MT/1** format wi
 
 | Crate | What it is |
 |---|---|
-| `core` | MT/1 crypto record layer (ChaCha20-Poly1305, 8-byte data tag / 16-byte control tag, sliding replay window), wire framing (batch + control TLVs), Noise-IK handshake, session ids. |
+| `core` | MT/1 crypto record layer (ChaCha20-Poly1305, 8-byte data tag / 16-byte control tag, sliding replay window), wire framing (batch + control TLVs), Noise NKpsk0 handshake, secret-derived record roots, UID32/SID32. |
 | `transport` | `Link` trait (carrier-agnostic reliable message channel) + loopback; **passive estimator** (latency/capacity, ported from ITOM `engine/estimate`); **active probe/classifier** (Healthy/Filtered/DnsOnly/Offline). |
 | `mux` | MT/1 stream multiplexer over one Link (OPEN/CLOSE/RESET, coalescing writer, HOL-free reader). |
 | `router` | Carrier selection (hierarchy + hardening: filtered drops foreign, UDP-blocked drops UDP carriers, MultiDNS failure-mode-only with an IMAP-feedback exception) + health (simplified ITOM conductor). |
@@ -22,6 +22,13 @@ Data-path flow: `probe` → `router.select` → `manager.establish` → `Carrier
 
 **Tests:** 89 Rust (plus 3 ignored live Jitsi tests) + 5 Node passing; `clippy -D warnings` clean; `cargo fmt --check` clean; `unsafe`
 forbidden in every crate. Run: `cargo test --workspace` and `cd worker && node --test`.
+
+## MT/1 authenticated handshake and SID32 revision
+
+The logical session ID is a server-assigned, nonzero 32-bit unsigned integer.
+The client authenticates with a unique random per-user PSK and pins the server X25519 public key.
+See [MT/1 handshake and SID32 wire](MT1-SID32.md) for the format, compatibility,
+credential configuration, and test requirements. The historical test totals above predate this change.
 
 ## Proven in-process (no live servers)
 

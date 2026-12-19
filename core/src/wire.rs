@@ -1,6 +1,7 @@
 //! MT/1 framing (spec §3.5, §3.7).
 //!
-//! Two formats:
+//! The handshake response begins with a 4-byte big-endian SID, followed by its opaque payload.
+//! Two additional formats:
 //!   - The **data-plane batch** coalesces several record-layer frames into one carrier message
 //!     (one JVB `EndpointMessage`), amortizing the carrier envelope. Layout:
 //!     `[version:1] ( [len:uvarint][record] )*`.
@@ -8,6 +9,7 @@
 //!     is the critical bit (`0x80`): an unknown critical type is rejected, an unknown non-critical
 //!     type ignored.
 
+use crate::session::Sid;
 use crate::varint::{put_uvarint, read_uvarint};
 
 /// First byte of every frame batch.
@@ -40,6 +42,8 @@ pub mod tlv {
 /// Framing errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    /// Missing or zero SID in a handshake response.
+    BadSessionResponse,
     /// A malformed frame batch.
     BadBatch,
     /// A malformed TLV sequence.
@@ -48,6 +52,25 @@ pub enum Error {
     UnknownCritical,
     /// A TLV value longer than the u16 length field allows.
     TlvTooLong,
+}
+
+// ---- handshake response ----
+
+/// Encodes [SID:u32 BE][opaque server payload]. Zero is never a valid assigned SID.
+pub fn session_response(sid: Sid, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    if sid == Sid::NONE {
+        return Err(Error::BadSessionResponse);
+    }
+    let mut out = Vec::with_capacity(Sid::SIZE + payload.len());
+    out.extend_from_slice(&sid.to_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decodes the SID prefix and returns the original opaque payload.
+pub fn split_session_response(payload: &[u8]) -> Result<(Sid, &[u8]), Error> {
+    let sid = Sid::from_bytes(payload).map_err(|_| Error::BadSessionResponse)?;
+    Ok((sid, &payload[Sid::SIZE..]))
 }
 
 // ---- data-plane batch ----
@@ -157,6 +180,27 @@ mod tests {
         let packed = batch(&ins);
         let out = split_batch(&packed).unwrap();
         assert_eq!(out, ins);
+    }
+
+    #[test]
+    fn session_response_exact_bytes_and_invalid_sid() {
+        let sid = Sid(0x0102_0304);
+        let encoded = session_response(sid, b"abc").unwrap();
+        assert_eq!(encoded, [1, 2, 3, 4, b'a', b'b', b'c']);
+        assert_eq!(split_session_response(&encoded), Ok((sid, &b"abc"[..])));
+        assert_eq!(session_response(sid, b"").unwrap().len(), 4);
+        assert_eq!(
+            split_session_response(&[1, 2, 3]),
+            Err(Error::BadSessionResponse)
+        );
+        assert_eq!(
+            split_session_response(&[0, 0, 0, 0]),
+            Err(Error::BadSessionResponse)
+        );
+        assert_eq!(
+            session_response(Sid::NONE, b""),
+            Err(Error::BadSessionResponse)
+        );
     }
 
     #[test]

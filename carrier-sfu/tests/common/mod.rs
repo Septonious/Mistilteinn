@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mistilteinn_core::handshake::generate_keypair;
+use mistilteinn_core::handshake::{generate_keypair, generate_psk};
+use mistilteinn_core::session::Uid;
+use std::collections::HashMap;
 use mistilteinn_mux::Session;
 use mistilteinn_relay::{forward, serve};
 use mistilteinn_transport::Link;
@@ -43,10 +45,13 @@ fn pct(sorted: &mut [Duration], p: f64) -> f64 {
 /// corrupted or dropped (the link closes on a numbering gap).
 pub async fn measure(client: Box<dyn Link>, server: Box<dyn Link>) {
     let bulk = bulk();
-    let (ck, sk) = (generate_keypair(), generate_keypair());
+    let sk = generate_keypair();
+    let uid = Uid(1);
+    let psk = generate_psk();
+    let users = HashMap::from([(uid, psk)]);
     let (client, server) = tokio::join!(
-        Session::connect(client, &ck.private, &sk.public, b""),
-        Session::accept(server, &sk.private, b""),
+        Session::connect(client, uid, &psk, &sk.public, b""),
+        Session::accept(server, &sk.private, &users, b""),
     );
     tokio::spawn(serve(server.unwrap().0));
 

@@ -15,8 +15,13 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.get(1).map(String::as_str) == Some("user-keygen") {
+        println!("{}", hex::encode(mistilteinn_core::handshake::generate_psk()));
+        return ExitCode::SUCCESS;
+    }
+
     let Some(path) = args.get(1) else {
-        eprintln!("usage: mistilteinn-server <config.json> | keygen");
+        eprintln!("usage: mistilteinn-server <config.json> | keygen | user-keygen");
         return ExitCode::FAILURE;
     };
     let cfg = match std::fs::read(path) {

@@ -14,6 +14,7 @@ use serde::Deserialize;
 use mistilteinn_carrier_sfu::jitsi::{self, DataMode, JitsiConfig};
 use mistilteinn_carrier_sfu::kontur::{self, KonturConfig};
 use mistilteinn_control::Cache;
+use mistilteinn_core::session::Uid;
 use mistilteinn_core::wire::tlv;
 use mistilteinn_mux::Session;
 use mistilteinn_transport::tcp::TcpLink;
@@ -54,16 +55,14 @@ fn wait_secs() -> u64 {
 }
 
 /// Client configuration (JSON).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ClientConfig {
     /// Server static X25519 **public** key, hex (from `mistilteinn-server keygen`).
     pub server_pub: String,
-    /// Client private key, hex; omit to generate an ephemeral one each run.
-    #[serde(default)]
-    pub client_key: Option<String>,
-    /// User identity sent in the handshake (opaque to the carrier).
-    #[serde(default = "default_uid")]
-    pub uid: String,
+    /// Registered user credential (32 random bytes, hex), from the server administrator.
+    pub psk: String,
+    /// Registered 32-bit user identity (visible lookup hint, authenticated by the handshake).
+    pub uid: u32,
     /// Local SOCKS5 listen address — **bind loopback only** (no auth; §21).
     #[serde(default = "default_socks")]
     pub socks: String,
@@ -72,9 +71,6 @@ pub struct ClientConfig {
     pub carrier: CarrierCfg,
 }
 
-fn default_uid() -> String {
-    "user".to_string()
-}
 fn default_socks() -> String {
     "127.0.0.1:1080".to_string()
 }
@@ -131,18 +127,25 @@ async fn connect_carrier(cfg: &CarrierCfg) -> std::io::Result<Box<dyn Link>> {
 /// Runs the client: connect, serve SOCKS5, and consume manifests, until the session or listener ends.
 pub async fn run_client(cfg: ClientConfig) -> std::io::Result<()> {
     let server_pub = decode_key(&cfg.server_pub)?;
-    let client_priv = match &cfg.client_key {
-        Some(k) => decode_key(k)?,
-        None => mistilteinn_core::handshake::generate_keypair().private,
-    };
+    let psk = decode_key(&cfg.psk)?;
+    if psk == [0; 32] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "zero user PSK",
+        ));
+    }
 
     let link = connect_carrier(&cfg.carrier).await?;
     let (session, _payload2) =
-        Session::connect(link, &client_priv, &server_pub, cfg.uid.as_bytes())
+        Session::connect(link, Uid(cfg.uid), &psk, &server_pub, b"")
             .await
             .map_err(io)?;
     let session = Arc::new(session);
-    log::info!("session up over {}", cfg.carrier_kind());
+    log::info!(
+        "session {:08x} up over {}",
+        session.sid().0,
+        cfg.carrier_kind()
+    );
 
     tokio::spawn(consume_manifests(session.clone(), cfg.cache_path.clone()));
 
@@ -187,12 +190,12 @@ mod tests {
     #[test]
     fn config_parses_with_defaults() {
         let c: ClientConfig = serde_json::from_str(
-            r#"{"server_pub":"ab","cache_path":"/tmp/c.json","carrier":{"kind":"tcp","addr":"127.0.0.1:9000"}}"#,
+            r#"{"server_pub":"ab","uid":9,"psk":"cd","cache_path":"/tmp/c.json","carrier":{"kind":"tcp","addr":"127.0.0.1:9000"}}"#,
         )
         .unwrap();
         assert_eq!(c.socks, "127.0.0.1:1080");
-        assert_eq!(c.uid, "user");
-        assert!(c.client_key.is_none());
+        assert_eq!(c.uid, 9);
+        assert_eq!(c.psk, "cd");
         assert_eq!(c.carrier_kind(), "tcp");
     }
 }
