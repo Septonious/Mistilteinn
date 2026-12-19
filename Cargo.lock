@@ -1117,6 +1117,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mistilteinn-control"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mistilteinn-core"
 version = "0.1.0"
 dependencies = [

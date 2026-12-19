@@ -1,0 +1,219 @@
+//! The control plane's carrier-status **manifest** (spec §17.4–17.6) and its **file-backed
+//! authoritative store** (§17.5, §18).
+//!
+//! The manifest is the server→client message: for each carrier, its status and the links a client
+//! needs to use it now (SFU room URLs, DNS resolvers, IMAP accounts). It is persisted to a plain file
+//! and the invariant is **write-then-form**: every change is written to that file — atomically
+//! (temp + rename) — **before** any message is formed, so the file is the single source of truth,
+//! survives a restart, and is directly inspectable. The in-memory [`Manifest`] is kept in lockstep
+//! with the file ([`Store::update`] persists before returning), so a message is only ever formed from
+//! durable state. The worker's `worker/registry.cjs` → `rooms.json` is the Kontur-room slice of the
+//! same pattern; this is the whole-manifest version the server publishes.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Server-published carrier status (§17.4). Distinct from the client-side live
+/// `router::CarrierHealth`: this is config- and link-aware and authoritative for what a client tries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CarrierStatus {
+    /// All configured links up and validated.
+    Healthy,
+    /// Some links down, ≥1 still up; `dead` links are enumerated so clients avoid them.
+    Degraded,
+    /// All links down, none reconnectable.
+    Dead,
+    /// Operator-disabled in server config; no automatic repair.
+    Offline,
+}
+
+/// One usable link of a carrier (an SFU room URL, a DNS resolver, an IMAP account).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEntry {
+    pub logical_id: String,
+    pub url: String,
+    /// The server joined and validated this link before publishing it (§9.7).
+    #[serde(default)]
+    pub server_verified: bool,
+    /// A degraded carrier marks its dead links so clients skip them.
+    #[serde(default)]
+    pub dead: bool,
+}
+
+/// One carrier's status and the links a client may use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarrierEntry {
+    pub carrier_id: u32,
+    /// Provider family: "p2p", "kontur", "jitsi", … (maps to a `router::CarrierScope`/tier).
+    pub kind: String,
+    pub status: CarrierStatus,
+    #[serde(default)]
+    pub links: Vec<LinkEntry>,
+}
+
+/// The server→client carrier manifest (§17.5). `revision` is monotonic; clients reject a rollback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub revision: u64,
+    pub deployment_id: String,
+    #[serde(default)]
+    pub carriers: Vec<CarrierEntry>,
+}
+
+/// File-backed authoritative manifest store (the server's source of truth, §17.5 / §18).
+pub struct Store {
+    path: PathBuf,
+    manifest: Manifest,
+}
+
+impl Store {
+    /// Open the store at `path`. A missing file starts an empty manifest at revision 0 seeded with
+    /// `deployment_id`; an existing file is loaded as-is (its own `deployment_id` wins).
+    pub fn open(path: impl AsRef<Path>, deployment_id: &str) -> io::Result<Store> {
+        let path = path.as_ref().to_path_buf();
+        let manifest = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Manifest {
+                revision: 0,
+                deployment_id: deployment_id.to_string(),
+                carriers: Vec::new(),
+            },
+            Err(e) => return Err(e),
+        };
+        Ok(Store { path, manifest })
+    }
+
+    /// The current manifest — the exact shape published to clients.
+    pub fn snapshot(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The server→client message body (the serialized current manifest). Only ever called after
+    /// [`update`](Self::update) has persisted the change, so it reflects durable state.
+    pub fn message(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.manifest).expect("manifest serializes")
+    }
+
+    /// Apply `change` to the carrier list, bump the revision, and **persist atomically before
+    /// returning** (write-then-form, §17.5). Returns the new revision.
+    pub fn update(&mut self, change: impl FnOnce(&mut Vec<CarrierEntry>)) -> io::Result<u64> {
+        change(&mut self.manifest.carriers);
+        self.manifest.revision += 1;
+        self.persist()?;
+        Ok(self.manifest.revision)
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // Write a temp file then rename: a crash leaves either the old file or the new, never a torn
+        // one, so the manifest a client reads is always a complete revision.
+        let tmp = self.path.with_extension("json.tmp");
+        let mut bytes = serde_json::to_vec_pretty(&self.manifest).expect("manifest serializes");
+        bytes.push(b'\n');
+        fs::write(&tmp, &bytes)?;
+        fs::rename(&tmp, &self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mt1-control-{tag}-{nanos}.json"))
+    }
+
+    fn carrier(id: u32, kind: &str, status: CarrierStatus) -> CarrierEntry {
+        CarrierEntry {
+            carrier_id: id,
+            kind: kind.to_string(),
+            status,
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn empty_on_missing_file() {
+        let p = temp_path("missing");
+        let s = Store::open(&p, "dep-1").unwrap();
+        assert_eq!(s.snapshot().revision, 0);
+        assert_eq!(s.snapshot().deployment_id, "dep-1");
+        assert!(s.snapshot().carriers.is_empty());
+        assert!(!p.exists()); // open alone writes nothing
+    }
+
+    #[test]
+    fn update_persists_and_bumps_revision() {
+        let p = temp_path("persist");
+        let mut s = Store::open(&p, "dep-1").unwrap();
+        let rev = s
+            .update(|cs| cs.push(carrier(2, "kontur", CarrierStatus::Healthy)))
+            .unwrap();
+        assert_eq!(rev, 1);
+        assert!(p.exists());
+
+        // Reopen from disk: the change is durable and identical.
+        let reopened = Store::open(&p, "ignored").unwrap();
+        assert_eq!(reopened.snapshot(), s.snapshot());
+        assert_eq!(reopened.snapshot().revision, 1);
+        assert_eq!(reopened.snapshot().carriers[0].kind, "kontur");
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn message_is_the_persisted_manifest() {
+        let p = temp_path("message");
+        let mut s = Store::open(&p, "dep-1").unwrap();
+        s.update(|cs| {
+            cs.push(CarrierEntry {
+                carrier_id: 2,
+                kind: "kontur".into(),
+                status: CarrierStatus::Degraded,
+                links: vec![
+                    LinkEntry {
+                        logical_id: "r1".into(),
+                        url: "https://{space}/mt1aaaa".into(),
+                        server_verified: true,
+                        dead: false,
+                    },
+                    LinkEntry {
+                        logical_id: "r2".into(),
+                        url: "https://{space}/mt1bbbb".into(),
+                        server_verified: false,
+                        dead: true,
+                    },
+                ],
+            })
+        })
+        .unwrap();
+
+        // The message body round-trips, and matches what is on disk (write-then-form).
+        let from_msg: Manifest = serde_json::from_slice(&s.message()).unwrap();
+        let from_file: Manifest = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert_eq!(&from_msg, s.snapshot());
+        assert_eq!(from_file, from_msg);
+        // A degraded carrier enumerates its dead link.
+        assert!(from_msg.carriers[0].links.iter().any(|l| l.dead));
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn status_lowercases_on_the_wire() {
+        // The wire/file spelling is stable and lowercase (clients and operators read it).
+        let json = serde_json::to_string(&CarrierStatus::Offline).unwrap();
+        assert_eq!(json, "\"offline\"");
+        let back: CarrierStatus = serde_json::from_str("\"dead\"").unwrap();
+        assert_eq!(back, CarrierStatus::Dead);
+    }
+}
