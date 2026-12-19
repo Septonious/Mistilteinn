@@ -13,7 +13,7 @@
 //! shortcut: no per-stream byte budget — a peer flooding a stream the app never reads grows memory
 //! unbounded; upgrade to credit-based flow control (spec §6.3) if that ever matters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -311,6 +311,7 @@ async fn writer_loop(
                 while let Ok(req) = write_rx.try_recv() {
                     drained.push(req);
                 }
+                let drained = fair_queue(drained);
                 // Try to drain queued records onto the OLD link (lossless when it is still up), then a
                 // MIGRATE barrier tells the peer the old link is fully delivered.
                 let sent = send_batches(&mut sealer, &link, &drained, max_message(&link)).await;
@@ -333,6 +334,7 @@ async fn writer_loop(
                 while let Ok(req) = write_rx.try_recv() {
                     reqs.push(req); // opportunistically coalesce (spec §3.5)
                 }
+                let reqs = fair_queue(reqs);
                 // A failed send means the link died; keep looping so a migrate can swap it. Records
                 // sent in that window are lost (abrupt-failure replay is the P6 hardening).
                 send_batches(&mut sealer, &link, &reqs, max_message(&link)).await;
@@ -346,6 +348,55 @@ fn max_message(link: &Arc<dyn Link>) -> usize {
         0 => usize::MAX,
         m => m,
     }
+}
+
+/// Reorders one drained batch round-robin across lanes — one record per lane per cycle — so a lane
+/// that floods the queue (a saturating bulk transfer) cannot head-of-line-block a latency-sensitive
+/// lane sharing the link. Each lane's own records keep their order (stream reliability is per-lane),
+/// and interleaving lanes on the wire is what multiplexing already does. Control-lane records
+/// (OPEN/FIN/MIGRATE) gate the data lanes and keep their own order — a lane's first data must not
+/// overtake its OPEN, nor its FIN overtake its data — so they act as barriers: data is fair-queued
+/// only within each run between control records, never moved across one. In steady bulk+interactive
+/// traffic a drain carries no control records, so it is one run and a 1-record interactive lane
+/// reaches the first cycle instead of trailing the whole bulk backlog (fair queueing).
+fn fair_queue(reqs: Vec<WriteReq>) -> Vec<WriteReq> {
+    if reqs.len() <= 1 {
+        return reqs;
+    }
+    let mut out = Vec::with_capacity(reqs.len());
+    let mut lanes: Vec<(u64, VecDeque<WriteReq>)> = Vec::new();
+    for r in reqs {
+        if r.lane == CONTROL_LANE {
+            drain_round_robin(&mut lanes, &mut out); // flush the buffered run, then the barrier
+            out.push(r);
+            continue;
+        }
+        match lanes.iter_mut().find(|(l, _)| *l == r.lane) {
+            Some((_, q)) => q.push_back(r),
+            None => {
+                let l = r.lane;
+                lanes.push((l, VecDeque::from([r])));
+            }
+        }
+    }
+    drain_round_robin(&mut lanes, &mut out);
+    out
+}
+
+/// Emits the buffered per-lane runs one record per lane per cycle (each lane keeps its order), then
+/// clears them. Helper for [`fair_queue`].
+fn drain_round_robin(lanes: &mut Vec<(u64, VecDeque<WriteReq>)>, out: &mut Vec<WriteReq>) {
+    let mut any = true;
+    while any {
+        any = false;
+        for (_, q) in lanes.iter_mut() {
+            if let Some(r) = q.pop_front() {
+                out.push(r);
+                any = true;
+            }
+        }
+    }
+    lanes.clear();
 }
 
 /// Seals each request and sends them as one or more coalesced batches, each capped at the carrier's
@@ -522,6 +573,46 @@ async fn handle_control(
 mod tests {
     use super::*;
     use mistilteinn_transport::loopback;
+
+    #[test]
+    fn fair_queue_interleaves_without_reordering_lanes() {
+        // Lane 7 floods 5 records; lane 3 (interactive) has 1 enqueued last.
+        let mut reqs: Vec<WriteReq> = (0..5)
+            .map(|i| WriteReq { lane: 7, data: vec![i] })
+            .collect();
+        reqs.push(WriteReq { lane: 3, data: vec![99] });
+        let out = fair_queue(reqs);
+        // The lone lane-3 record reaches cycle 0 (position < the number of lanes), not the tail.
+        let pos = out.iter().position(|r| r.lane == 3).unwrap();
+        assert!(pos < 2, "interactive lane stuck at {pos}");
+        // Lane 7 keeps its own order.
+        let l7: Vec<u8> = out.iter().filter(|r| r.lane == 7).map(|r| r.data[0]).collect();
+        assert_eq!(l7, vec![0, 1, 2, 3, 4]);
+        assert_eq!(out.len(), 6);
+    }
+
+    #[test]
+    fn fair_queue_never_moves_data_across_control() {
+        // OPEN must precede its lane's data; FIN must follow it. Barriers keep that order.
+        let open = WriteReq { lane: CONTROL_LANE, data: vec![1] };
+        let fin = WriteReq { lane: CONTROL_LANE, data: vec![2] };
+        let reqs = vec![
+            WriteReq { lane: CONTROL_LANE, data: vec![0] }, // some earlier control
+            WriteReq { lane: 5, data: vec![10] },           // data before OPEN(6)
+            WriteReq { lane: CONTROL_LANE, data: vec![1] }, // OPEN(6) barrier
+            WriteReq { lane: 6, data: vec![20] },           // data after OPEN(6)
+            WriteReq { lane: CONTROL_LANE, data: vec![2] }, // FIN(6) barrier
+            WriteReq { lane: 6, data: vec![21] },           // (would be a protocol error, but must stay put)
+        ];
+        let _ = (&open, &fin);
+        let out = fair_queue(reqs);
+        let lanes: Vec<u64> = out.iter().map(|r| r.lane).collect();
+        // Every data record stays on its original side of each control barrier.
+        let open_at = out.iter().position(|r| r.lane == CONTROL_LANE && r.data == [1]).unwrap();
+        let fin_at = out.iter().position(|r| r.lane == CONTROL_LANE && r.data == [2]).unwrap();
+        let d6_first = out.iter().position(|r| r.lane == 6 && r.data == [20]).unwrap();
+        assert!(d6_first > open_at && d6_first < fin_at, "lane-6 data escaped its OPEN/FIN: {lanes:?}");
+    }
 
     fn sessions() -> (Session, Session) {
         let (la, lb) = loopback::pair();

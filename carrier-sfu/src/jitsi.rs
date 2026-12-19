@@ -37,7 +37,9 @@ use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, RTCSessionD
 
 use rtc::interceptor::Registry;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::interceptor_registry::{
+    configure_nack, configure_twcc, register_default_interceptors,
+};
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_VP8};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
@@ -251,8 +253,15 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
         engine
             .register_codec(vp8_codec(), RtpCodecKind::Video)
             .map_err(wrtc_err)?;
-        let registry =
-            register_default_interceptors(Registry::new(), &mut engine).map_err(wrtc_err)?;
+        // Lever 3 (KONTUR_VP8_TWCC=1): full transport-cc — NACK + TWCC sender & receiver + the
+        // transport-wide-cc header extension — so JVB's bandwidth estimate can climb. Default is the
+        // standard set (NACK + reports + TWCC receiver only).
+        let registry = if std::env::var("KONTUR_VP8_TWCC").as_deref() == Ok("1") {
+            let r = configure_nack(Registry::new(), &mut engine);
+            configure_twcc(r, &mut engine).map_err(wrtc_err)?
+        } else {
+            register_default_interceptors(Registry::new(), &mut engine).map_err(wrtc_err)?
+        };
         builder = builder
             .with_media_engine(engine)
             .with_interceptor_registry(registry);
@@ -317,12 +326,18 @@ async fn establish(j: &Join) -> Result<Box<dyn Link>> {
             .first()
             .map(|c| c.payload_type)
             .ok_or_else(|| wrtc_err("VP8 was not negotiated"))?;
-        // Now that the peer is known, ask the bridge for its video.
+        // Now that the peer is known, ask the bridge for its video. Lever 2 (KONTUR_VP8_DESKTOP=1):
+        // claim a 100 Mbps assumed bandwidth so JVB does not throttle the allocation.
+        let c = if desktop() {
+            json!({"maxHeight": 2160, "assumedBandwidthBps": 100_000_000i64})
+        } else {
+            json!({"maxHeight": 2160})
+        };
         let want = json!({
             "colibriClass": "ReceiverVideoConstraints",
             "lastN": -1,
-            "defaultConstraints": {"maxHeight": 2160},
-            "constraints": {format!("{peer}-v0"): {"maxHeight": 2160}},
+            "defaultConstraints": c.clone(),
+            "constraints": {format!("{peer}-v0"): c},
         });
         dc.send_text(&want.to_string()).await.map_err(wrtc_err)?;
         let (link, ctrls) = vp8::start(track, dc.clone(), peer.clone(), ssrc, pt, rtp_rx, closer);
@@ -681,8 +696,9 @@ impl Xmpp {
     async fn join(&mut self, j: &Join, nick: &str) -> Result<()> {
         let media = if j.mode == DataMode::Vp8 {
             format!(
-                "<SourceInfo>{{\"{nick}-v0\":{{\"muted\":false,\"videoType\":\"camera\"}}}}</SourceInfo>\
-                 <videomuted>false</videomuted>"
+                "<SourceInfo>{{\"{nick}-v0\":{{\"muted\":false,\"videoType\":\"{vt}\"}}}}</SourceInfo>\
+                 <videomuted>false</videomuted>",
+                vt = video_type()
             )
         } else {
             String::new()
@@ -1046,11 +1062,12 @@ fn session_accept(sdp: &str, sid: &str, jid: &str, video: Option<&str>) -> Optio
              <description xmlns='urn:xmpp:jingle:apps:rtp:1' media='video' ssrc='{ssrc}'>\
              <payload-type id='{pt}' name='VP8' clockrate='90000'/>\
              <source xmlns='urn:xmpp:jingle:apps:rtp:ssma:0' ssrc='{ssrc}' name='{}' \
-             videoType='camera'><parameter name='msid' value='{}'/></source><rtcp-mux/>\
+             videoType='{vt}'><parameter name='msid' value='{}'/></source><rtcp-mux/>\
              </description>{}</content>",
             esc(name),
             esc(msid),
             transport("")?,
+            vt = video_type(),
         );
         group = "<group xmlns='urn:xmpp:jingle:apps:grouping:0' semantics='BUNDLE'>\
                  <content name='video'/><content name='data'/></group>"
@@ -1070,6 +1087,20 @@ fn session_accept(sdp: &str, sid: &str, jid: &str, video: Option<&str>) -> Optio
         esc(sid),
         esc(jid),
     ))
+}
+
+/// Lever 2: `desktop` source type (vs `camera`) tells JVB to treat the track as a screen-share and
+/// not throttle it to a camera's bitrate. Gated by `KONTUR_VP8_DESKTOP=1`.
+fn desktop() -> bool {
+    std::env::var("KONTUR_VP8_DESKTOP").as_deref() == Ok("1")
+}
+
+fn video_type() -> &'static str {
+    if desktop() {
+        "desktop"
+    } else {
+        "camera"
+    }
 }
 
 /// The only video codec we offer; 100 is the payload type Jitsi uses for VP8.

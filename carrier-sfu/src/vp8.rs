@@ -78,12 +78,34 @@ const KEEPALIVE: Duration = Duration::from_millis(50);
 /// only when a path can take it; latency stability is the priority.
 const TARGET_BPS: u64 = 12_000_000;
 
-/// `0x10` VP8 payload descriptor (S=1, no extensions) + a 16x16 keyframe header (frame tag, the
-/// `9d 01 2a` start code, 16x16 dimensions). Every data packet starts with this so the bridge reads
-/// it as a forwardable keyframe; our sequence and data follow.
-const PREFIX: [u8; 11] = [
+/// `0x10` VP8 payload descriptor (S=1, no extensions) + a keyframe header (frame tag, the `9d 01 2a`
+/// start code, dimensions). Every data packet starts with this so the bridge reads it as a
+/// forwardable keyframe; our sequence and data follow. Both prefixes are 11 bytes with the dims 4
+/// bytes after the start code, so `unpack()` (which locates by the start code + a fixed 7-byte skip)
+/// is prefix-agnostic.
+///
+/// SD claims 16×16; HD claims 1920×1080 (lever 1). JVB's `BitrateController` allocates bitrate to the
+/// *claimed* resolution, so a 16×16 track is throttled hard — the 1080p claim is the single biggest
+/// bandwidth lever. ANet frame tag for 1080p: `30 01 00 | 9d 01 2a | 80 07 38 04` (0x0780=1920,
+/// 0x0438=1080, P=0, keyframe-only). Selected by `KONTUR_VP8_HD=1`.
+const PREFIX_SD: [u8; 11] = [
     0x10, 0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00,
 ];
+const PREFIX_HD: [u8; 11] = [
+    0x10, 0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x07, 0x38, 0x04,
+];
+const PREFIX_LEN: usize = 11;
+
+fn prefix() -> &'static [u8; PREFIX_LEN] {
+    static P: std::sync::OnceLock<&'static [u8; PREFIX_LEN]> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        if std::env::var("KONTUR_VP8_HD").as_deref() == Ok("1") {
+            &PREFIX_HD
+        } else {
+            &PREFIX_SD
+        }
+    })
+}
 /// The VP8 start code, searched for on receive so we survive any descriptor rewrite by the bridge.
 const START_CODE: [u8; 3] = [0x9d, 0x01, 0x2a];
 /// Sequence sentinel for an idle keyframe the receiver ignores.
@@ -130,8 +152,8 @@ fn jitter_ms() -> u64 {
 
 /// Builds one packet payload: the keyframe prefix, the 64-bit sequence, then the data slice.
 fn pack(seq: u64, data: &[u8]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(PREFIX.len() + 8 + data.len());
-    p.extend_from_slice(&PREFIX);
+    let mut p = Vec::with_capacity(PREFIX_LEN + 8 + data.len());
+    p.extend_from_slice(prefix());
     p.extend_from_slice(&seq.to_be_bytes());
     p.extend_from_slice(data);
     p
@@ -414,6 +436,14 @@ async fn sender(
     let mut sent_bytes = 0u64;
     let started = Instant::now();
 
+    // EDT adaptive pacer (lever 5), gated by KONTUR_VP8_PACER=edt. Paces in ns/byte with a ~1.5 ms
+    // coalescence horizon and AIMD on loss; otherwise the flat token pacer below.
+    let edt = std::env::var("KONTUR_VP8_PACER").as_deref() == Ok("edt");
+    let base_npb = 1e9 / (target as f64 / 8.0); // ns per byte at the target rate
+    const MAX_NPB: f64 = 160.0; // floor rate ≈ 50 Mbit/s (the slowest EDT will pace)
+    let mut cur_npb = base_npb;
+    let mut loss_seen = false; // a repair was requested since the last pace step
+
     let emit = |payload: Vec<u8>, rtp_seq: &mut u16, ts: &mut u32| {
         let pkt = rtp::Packet {
             header: rtp::header::Header {
@@ -444,6 +474,7 @@ async fn sender(
                     });
                 }
                 Ctrl::Need(seqs) => {
+                    loss_seen = true; // a gap was reported: EDT backs the rate off
                     for s in seqs {
                         if let Some(data) = cache.get(&s) {
                             repaired_bytes += data.len() as u64;
@@ -538,13 +569,32 @@ async fn sender(
         seq += 1;
         keepalive.reset();
 
-        // Pace to the target rate, but sleep only once the lead reaches a few ms: a sub-ms sleep
-        // rounds up to tokio's ~1ms timer granularity, which would cap the packet rate far below
-        // the sender's real throughput. Accumulate the debt and sleep it in one go instead.
-        let bits = (PREFIX.len() + 8 + take) as u64 * 8;
-        pace += Duration::from_secs_f64(bits as f64 / target as f64);
+        // Pace, but sleep only once the lead reaches the coalescence horizon: a sub-ms sleep rounds
+        // up to tokio's ~1ms timer granularity, which would cap the packet rate far below the
+        // sender's real throughput. Accumulate the debt and sleep it in one go instead.
+        let wire = (PREFIX_LEN + 8 + take) as u64; // bytes on the wire for this packet
+        let (step, horizon) = if edt {
+            // AIMD: raise ns/byte (slow down) when a gap was reported, floor the rate near 50 Mbit/s;
+            // additively recover toward the target otherwise. 1.5 ms coalescence horizon.
+            if loss_seen {
+                cur_npb = (cur_npb * 1.3).min(MAX_NPB);
+                loss_seen = false;
+            } else {
+                cur_npb = (cur_npb - 0.5).max(base_npb);
+            }
+            (
+                Duration::from_nanos((wire as f64 * cur_npb) as u64),
+                Duration::from_micros(1500),
+            )
+        } else {
+            (
+                Duration::from_secs_f64((wire * 8) as f64 / target as f64),
+                Duration::from_millis(4),
+            )
+        };
+        pace += step;
         match pace.checked_duration_since(Instant::now()) {
-            Some(d) if d >= Duration::from_millis(4) => tokio::time::sleep(d).await,
+            Some(d) if d >= horizon => tokio::time::sleep(d).await,
             Some(_) => {}                  // small lead: keep sending, no sub-ms sleep
             None => pace = Instant::now(), // fell behind; do not bank credit
         }
