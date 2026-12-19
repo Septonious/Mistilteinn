@@ -1121,6 +1121,25 @@ name = "mistilteinn-classifier"
 version = "0.1.0"
 
 [[package]]
+name = "mistilteinn-client"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "hex",
+ "log",
+ "mistilteinn-carrier-sfu",
+ "mistilteinn-control",
+ "mistilteinn-core",
+ "mistilteinn-mux",
+ "mistilteinn-relay",
+ "mistilteinn-server",
+ "mistilteinn-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mistilteinn-control"
 version = "0.1.0"
 dependencies = [
@@ -1183,6 +1202,24 @@ version = "0.1.0"
 dependencies = [
  "mistilteinn-classifier",
  "mistilteinn-transport",
+]
+
+[[package]]
+name = "mistilteinn-server"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "hex",
+ "log",
+ "mistilteinn-carrier-sfu",
+ "mistilteinn-control",
+ "mistilteinn-core",
+ "mistilteinn-mux",
+ "mistilteinn-relay",
+ "mistilteinn-transport",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
