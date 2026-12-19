@@ -79,6 +79,25 @@ two unit tests; all 13 mux tests pass.
 Measured effect (single room, 100 M): **loaded RTT 587 → 396 ms**, and interactive round-trips per bulk
 **13 → 19** (starvation gone). At 12 M: 4449 → 2958 ms.
 
+### Loaded RTT: before this session vs now
+
+Loaded RTT (RTT while a saturating bulk shares the tunnel) was **not instrumented before this
+session** — the redundancy and qualification runs recorded only *idle* ping/pong RTT (~44 ms median),
+so bulk-contention latency was invisible. This session added the concurrent loaded-pinger to
+`common::measure`. The "before" column below is the transport exactly as it stood before this session
+(the pre-fair-queue FIFO mux writer; the mux change is this session's only transport change that
+affects loaded RTT), measured with the new instrument.
+
+| scenario (Kontur, single room) | idle p50 | loaded p50 — before (FIFO) | loaded p50 — now (fair-queue) |
+|---|---|---|---|
+| 12 Mbit/s (old default rate) | 44 ms | 4449 ms | 2958 ms |
+| 100 Mbit/s | 45 ms | 587 ms | 396 ms |
+| 100 Mbit/s + 5 % loss | 45 ms | 823 ms | 593 ms |
+
+Idle RTT is unchanged (~44 ms) throughout — the win is entirely under load. Fair-queueing removes the
+FIFO head-of-line backlog; the residual (396 ms) is the shared window/pacing, addressed only by the
+future packet classifier below.
+
 ### Why it does not reach sub-100 ms
 
 Fair-queueing removes *starvation* but not the *shared flow-control window*: the interactive ping and
@@ -88,11 +107,24 @@ doubled for the echo). The floor is ~380 ms at 100 M, and it is *best* at the la
 there is no throughput↔latency window trade to exploit downward.
 
 Sub-100 ms under a saturating bulk needs the interactive lane to **bypass the bulk's window and
-pacing** — i.e. per-stream *priority*, not just fairness. The carrier window is aggregate by
-construction (it caps bytes onto the one lossy VP8 track and the ack is track-level, not per-mux-lane),
-so this cannot be a pure mux change: it needs either designated interactive streams with reserved
-capacity threaded through the carrier's send queue + window, or interactive traffic on a separate
-carrier/track. Left as follow-up (see "Not done").
+pacing** — i.e. per-stream *priority*, not just fairness.
+
+This priority is **not carrier-specific** (it is not a Jitsi thing): it is the same mux/carrier (Link)
+layer for every carrier — Kontur, Jitsi and p2p alike. Classifying which packets are
+fast/interactive/lightweight (by protocol, type, size and timing) is the job of the **universal packet
+estimator** (`transport::estimate::{Estimator, Kind, Phase}`) feeding the **router**, not of any one
+carrier. So per the design it is left as future work for the packet classifier/router rather than
+implemented here:
+
+- The estimator classifies each packet/flow (interactive vs bulk) across all Links.
+- The mux writer grants the interactive class priority (it already fair-queues lanes; this adds a
+  priority tier) **and** a reserved slice of the carrier's send budget.
+- The carrier's aggregate flow-control window (which caps bytes onto the one lossy VP8 track, acked at
+  the track level, not per mux-lane) exposes a small reserved share for the interactive class so it is
+  not gated behind the bulk's in-flight bytes — or interactive rides a separate track.
+
+Fair-queueing (this session) is the fairness half and lives correctly in the mux (carrier-agnostic).
+The priority half belongs with the estimator/router and is deferred there.
 
 ## Recommended production config
 
@@ -115,8 +147,10 @@ reachable with the current single-window/paced carrier — it needs per-stream p
 
 ## Not done / risks
 
-- **Sub-100 ms loaded RTT**: needs per-stream priority / reserved carrier capacity (above). Fair-queue
-  is the fairness half; the priority half crosses the mux↔carrier boundary and is not built.
+- **Sub-100 ms loaded RTT**: needs per-stream priority / reserved carrier capacity. This is universal
+  (all carriers/Links), so it is deferred to the **packet classifier/router** over the
+  `transport::estimate` estimator, not implemented here. Fair-queue is the fairness half and lives in
+  the mux; the priority half belongs with the estimator/router.
 - **Lever 6 (socket buffers)**: the webrtc fork exposes no UDP `SO_RCVBUF`/`SO_SNDBUF` setter; it would
   have to be a host sysctl (`net.core.rmem_default`/`wmem_default`), which was not exercised since the
   bottleneck is HOL/window, not socket buffering — it would not move these numbers.
