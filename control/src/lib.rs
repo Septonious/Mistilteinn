@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod wire;
+
 /// Server-published carrier status (§17.4). Distinct from the client-side live
 /// `router::CarrierHealth`: this is config- and link-aware and authoritative for what a client tries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,16 +111,71 @@ impl Store {
     }
 
     fn persist(&self) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+        write_atomic(&self.path, &self.manifest)
+    }
+}
+
+/// Write `manifest` as pretty JSON to `path` atomically (temp file + rename): a crash leaves either
+/// the old file or the new, never a torn one, so a reader always sees a complete revision.
+fn write_atomic(path: &Path, manifest: &Manifest) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut bytes = serde_json::to_vec_pretty(manifest).expect("manifest serializes");
+    bytes.push(b'\n');
+    fs::write(&tmp, &bytes)?;
+    fs::rename(&tmp, path)
+}
+
+/// Client-side cache of the last carrier manifest (§17.6): persisted to a file so the next startup
+/// can order carriers without first reaching the server, and **revision-guarded** so a stale or
+/// rolled-back manifest is rejected.
+pub struct Cache {
+    path: PathBuf,
+    current: Option<Manifest>,
+}
+
+impl Cache {
+    /// Open the cache at `path`; a missing file means no manifest cached yet.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Cache> {
+        let path = path.as_ref().to_path_buf();
+        let current = match fs::read(&path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Cache { path, current })
+    }
+
+    /// The cached manifest, if any.
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.current.as_ref()
+    }
+
+    /// The cached revision (0 if none).
+    pub fn revision(&self) -> u64 {
+        self.current.as_ref().map_or(0, |m| m.revision)
+    }
+
+    /// Apply an incoming manifest message: parse it, and if it is strictly newer than the cached
+    /// revision (or the first seen), persist it atomically and keep it. Returns the applied manifest,
+    /// or `None` if it was malformed or **not newer** (stale / rollback — rejected).
+    pub fn apply_message(&mut self, bytes: &[u8]) -> Option<&Manifest> {
+        let m: Manifest = serde_json::from_slice(bytes).ok()?;
+        let newer = self
+            .current
+            .as_ref()
+            .is_none_or(|cur| m.revision > cur.revision);
+        if !newer {
+            return None;
         }
-        // Write a temp file then rename: a crash leaves either the old file or the new, never a torn
-        // one, so the manifest a client reads is always a complete revision.
-        let tmp = self.path.with_extension("json.tmp");
-        let mut bytes = serde_json::to_vec_pretty(&self.manifest).expect("manifest serializes");
-        bytes.push(b'\n');
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, &self.path)
+        write_atomic(&self.path, &m).ok()?;
+        self.current = Some(m);
+        self.current.as_ref()
     }
 }
 

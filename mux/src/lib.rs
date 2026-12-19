@@ -64,6 +64,9 @@ struct Inner {
     epoch: AtomicU32,
     migrate_w: mpsc::Sender<Migrate>, // → writer task
     migrate_r: mpsc::Sender<Migrate>, // → reader task
+    // Application control TLVs received on lane 0 (CONFIG, CARRIER_STATUS_REQ, MAINT_SCHEDULE, …) —
+    // everything that is not a mux stream-lifecycle type — surfaced to the session owner.
+    control_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
 }
 
 /// A logical, message-granular stream within a session. `send` queues one record; `recv` yields the
@@ -134,6 +137,7 @@ fn control_tlv(typ: u8, lane: u64) -> Vec<u8> {
 pub struct Session {
     inner: Arc<Inner>,
     accept_rx: AsyncMutex<mpsc::Receiver<MuxStream>>,
+    control_rx: AsyncMutex<mpsc::UnboundedReceiver<(u8, Vec<u8>)>>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
@@ -148,6 +152,7 @@ impl Session {
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
         let (migrate_w, mw_rx) = mpsc::channel(MIGRATE_QUEUE);
         let (migrate_r, mr_rx) = mpsc::channel(MIGRATE_QUEUE);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             write_tx: write_tx.clone(),
             streams: Mutex::new(HashMap::new()),
@@ -155,6 +160,7 @@ impl Session {
             epoch: AtomicU32::new(0),
             migrate_w,
             migrate_r,
+            control_tx,
         });
 
         let writer = tokio::spawn(writer_loop(root, dir_send, link.clone(), write_rx, mw_rx));
@@ -170,6 +176,7 @@ impl Session {
         Session {
             inner,
             accept_rx: AsyncMutex::new(accept_rx),
+            control_rx: AsyncMutex::new(control_rx),
             reader,
             writer,
         }
@@ -252,6 +259,30 @@ impl Session {
             .await
             .map_err(|_| Error::Closed)?;
         Ok(())
+    }
+
+    /// Sends one application control TLV on lane 0 (e.g. the control plane's `CONFIG` manifest or a
+    /// `CARRIER_STATUS_REQ`). Rides the session's authenticated 16-byte-tag control stream. `value`
+    /// must fit the TLV u16 length (≤ 65535 bytes, and in practice one carrier message).
+    pub async fn send_control(&self, typ: u8, value: &[u8]) -> Result<()> {
+        let mut data = Vec::with_capacity(value.len() + 3);
+        wire::append_tlv(&mut data, typ, value)
+            .map_err(|_| Error::Io(std::io::Error::other("control value too long")))?;
+        self.inner
+            .write_tx
+            .send(WriteReq {
+                lane: CONTROL_LANE,
+                data,
+            })
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
+    /// Receives the next application control TLV `(type, value)` from the peer — the control-plane
+    /// types (CONFIG, CARRIER_STATUS_REQ, MAINT_SCHEDULE, REVOKE, PING, PONG), not the mux's own
+    /// stream-lifecycle ones. `None` once the session is closed.
+    pub async fn recv_control(&self) -> Option<(u8, Vec<u8>)> {
+        self.control_rx.lock().await.recv().await
     }
 }
 
@@ -452,30 +483,36 @@ async fn handle_control(
         if t.typ == tlv::MIGRATE {
             return true; // barrier (value = new epoch, for cross-check); caller swaps the link
         }
-        let Ok(bytes) = <[u8; 8]>::try_from(t.value) else {
-            continue;
-        };
-        let lane = u64::from_be_bytes(bytes);
-        match t.typ {
-            x if x == tlv::OPEN => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                inner.streams.lock().unwrap().insert(lane, tx);
-                let s = MuxStream {
-                    lane,
-                    write_tx: inner.write_tx.clone(),
-                    read_rx: rx,
-                };
-                let _ = accept_tx.send(s).await;
-            }
-            x if x == tlv::CLOSE => {
-                if let Some(tx) = inner.streams.lock().unwrap().remove(&lane) {
-                    let _ = tx.send(StreamItem::Fin);
+        // Stream lifecycle (OPEN/CLOSE/RESET) carries an 8-byte lane id and is handled here; every
+        // other control type is application/control-plane traffic surfaced via recv_control.
+        if matches!(t.typ, tlv::OPEN | tlv::CLOSE | tlv::RESET) {
+            let Ok(bytes) = <[u8; 8]>::try_from(t.value) else {
+                continue;
+            };
+            let lane = u64::from_be_bytes(bytes);
+            match t.typ {
+                x if x == tlv::OPEN => {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    inner.streams.lock().unwrap().insert(lane, tx);
+                    let s = MuxStream {
+                        lane,
+                        write_tx: inner.write_tx.clone(),
+                        read_rx: rx,
+                    };
+                    let _ = accept_tx.send(s).await;
+                }
+                x if x == tlv::CLOSE => {
+                    if let Some(tx) = inner.streams.lock().unwrap().remove(&lane) {
+                        let _ = tx.send(StreamItem::Fin);
+                    }
+                }
+                _ => {
+                    inner.streams.lock().unwrap().remove(&lane); // RESET: drop → read channel EOFs
                 }
             }
-            x if x == tlv::RESET => {
-                inner.streams.lock().unwrap().remove(&lane); // drop → read channel closes → EOF
-            }
-            _ => {} // PING/PONG/CREDIT reserved (see wire::tlv); flow control is channel-based
+        } else {
+            // CONFIG, CARRIER_STATUS_REQ, MAINT_SCHEDULE, REVOKE, PING, PONG → the session owner.
+            let _ = inner.control_tx.send((t.typ, t.value.to_vec()));
         }
     }
     false
@@ -676,5 +713,28 @@ mod tests {
                 "record {i} lost or out of order across migrate"
             );
         }
+    }
+
+    // Application control TLVs (the control plane's CONFIG manifest, CARRIER_STATUS_REQ) cross lane 0
+    // and surface via recv_control, not as a stream.
+    #[tokio::test]
+    async fn control_tlv_roundtrip() {
+        let (client, server) = sessions();
+        client
+            .send_control(tlv::CONFIG, b"manifest v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            server.recv_control().await,
+            Some((tlv::CONFIG, b"manifest v1".to_vec()))
+        );
+        server
+            .send_control(tlv::CARRIER_STATUS_REQ, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.recv_control().await,
+            Some((tlv::CARRIER_STATUS_REQ, Vec::new()))
+        );
     }
 }
