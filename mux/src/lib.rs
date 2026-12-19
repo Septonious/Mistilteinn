@@ -578,15 +578,25 @@ mod tests {
     fn fair_queue_interleaves_without_reordering_lanes() {
         // Lane 7 floods 5 records; lane 3 (interactive) has 1 enqueued last.
         let mut reqs: Vec<WriteReq> = (0..5)
-            .map(|i| WriteReq { lane: 7, data: vec![i] })
+            .map(|i| WriteReq {
+                lane: 7,
+                data: vec![i],
+            })
             .collect();
-        reqs.push(WriteReq { lane: 3, data: vec![99] });
+        reqs.push(WriteReq {
+            lane: 3,
+            data: vec![99],
+        });
         let out = fair_queue(reqs);
         // The lone lane-3 record reaches cycle 0 (position < the number of lanes), not the tail.
         let pos = out.iter().position(|r| r.lane == 3).unwrap();
         assert!(pos < 2, "interactive lane stuck at {pos}");
         // Lane 7 keeps its own order.
-        let l7: Vec<u8> = out.iter().filter(|r| r.lane == 7).map(|r| r.data[0]).collect();
+        let l7: Vec<u8> = out
+            .iter()
+            .filter(|r| r.lane == 7)
+            .map(|r| r.data[0])
+            .collect();
         assert_eq!(l7, vec![0, 1, 2, 3, 4]);
         assert_eq!(out.len(), 6);
     }
@@ -594,24 +604,60 @@ mod tests {
     #[test]
     fn fair_queue_never_moves_data_across_control() {
         // OPEN must precede its lane's data; FIN must follow it. Barriers keep that order.
-        let open = WriteReq { lane: CONTROL_LANE, data: vec![1] };
-        let fin = WriteReq { lane: CONTROL_LANE, data: vec![2] };
+        let open = WriteReq {
+            lane: CONTROL_LANE,
+            data: vec![1],
+        };
+        let fin = WriteReq {
+            lane: CONTROL_LANE,
+            data: vec![2],
+        };
         let reqs = vec![
-            WriteReq { lane: CONTROL_LANE, data: vec![0] }, // some earlier control
-            WriteReq { lane: 5, data: vec![10] },           // data before OPEN(6)
-            WriteReq { lane: CONTROL_LANE, data: vec![1] }, // OPEN(6) barrier
-            WriteReq { lane: 6, data: vec![20] },           // data after OPEN(6)
-            WriteReq { lane: CONTROL_LANE, data: vec![2] }, // FIN(6) barrier
-            WriteReq { lane: 6, data: vec![21] },           // (would be a protocol error, but must stay put)
+            WriteReq {
+                lane: CONTROL_LANE,
+                data: vec![0],
+            }, // some earlier control
+            WriteReq {
+                lane: 5,
+                data: vec![10],
+            }, // data before OPEN(6)
+            WriteReq {
+                lane: CONTROL_LANE,
+                data: vec![1],
+            }, // OPEN(6) barrier
+            WriteReq {
+                lane: 6,
+                data: vec![20],
+            }, // data after OPEN(6)
+            WriteReq {
+                lane: CONTROL_LANE,
+                data: vec![2],
+            }, // FIN(6) barrier
+            WriteReq {
+                lane: 6,
+                data: vec![21],
+            }, // (would be a protocol error, but must stay put)
         ];
         let _ = (&open, &fin);
         let out = fair_queue(reqs);
         let lanes: Vec<u64> = out.iter().map(|r| r.lane).collect();
         // Every data record stays on its original side of each control barrier.
-        let open_at = out.iter().position(|r| r.lane == CONTROL_LANE && r.data == [1]).unwrap();
-        let fin_at = out.iter().position(|r| r.lane == CONTROL_LANE && r.data == [2]).unwrap();
-        let d6_first = out.iter().position(|r| r.lane == 6 && r.data == [20]).unwrap();
-        assert!(d6_first > open_at && d6_first < fin_at, "lane-6 data escaped its OPEN/FIN: {lanes:?}");
+        let open_at = out
+            .iter()
+            .position(|r| r.lane == CONTROL_LANE && r.data == [1])
+            .unwrap();
+        let fin_at = out
+            .iter()
+            .position(|r| r.lane == CONTROL_LANE && r.data == [2])
+            .unwrap();
+        let d6_first = out
+            .iter()
+            .position(|r| r.lane == 6 && r.data == [20])
+            .unwrap();
+        assert!(
+            d6_first > open_at && d6_first < fin_at,
+            "lane-6 data escaped its OPEN/FIN: {lanes:?}"
+        );
     }
 
     fn sessions() -> (Session, Session) {
